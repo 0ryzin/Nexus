@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "common/host_stats.h"
+
+#include <algorithm>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -20,6 +22,35 @@ u64 HostStats::Installed() {
 #else
     const long pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGESIZE);
     return pages > 0 && size > 0 ? static_cast<u64>(pages) * static_cast<u64>(size) : 0;
+#endif
+}
+
+u64 HostStats::Free() {
+#ifdef _WIN32
+    MEMORYSTATUSEX m{};
+    m.dwLength = sizeof m;
+    return GlobalMemoryStatusEx(&m) ? std::max<u64>(m.ullAvailPhys, 1) : 0;
+#else
+    u64 kib = 0;
+    if (std::FILE* f = std::fopen("/proc/meminfo", "r")) {
+        char line[128];
+        unsigned long long v = 0;
+        while (std::fgets(line, sizeof line, f)) if (std::sscanf(line, "MemAvailable: %llu", &v) == 1) { kib = v; break; }
+        std::fclose(f);
+    }
+    return kib << 10;
+#endif
+}
+
+bool HostStats::Exhausted() {
+    constexpr u64 MiB = 1u << 20;
+#ifdef _WIN32
+    MEMORYSTATUSEX m{};
+    m.dwLength = sizeof m;
+    return GlobalMemoryStatusEx(&m) && (m.ullAvailPhys < 256 * MiB || m.ullAvailPageFile < 384 * MiB);
+#else
+    const u64 left = Free();
+    return left && left < 256 * MiB;
 #endif
 }
 

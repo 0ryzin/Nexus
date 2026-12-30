@@ -205,7 +205,7 @@ int main() {
         const auto write = [](u32 rs, u32 ra, u32 off, bool attribute, bool word) { return a::Raw(0x927).F(24, 8, ra).F(32, 8, rs).F(40, 24, off).F(75, 1, word).F(76, 2, attribute ? 3 : 0).F(79, 1, 1); };
         const auto read = [](u32 rd, u32 off) { return a::Raw(0x923).F(16, 8, rd).F(24, 8, a::RZ).F(40, 24, off).F(75, 1, 1).F(76, 2, 3).F(78, 1, 1); };
         shader_programs::Header h;
-        h.Set(0, 5, 1); h.Set(5, 5, 3); h.Set(10, 4, 1);
+        h.Set(0, 5, 1); h.Set(5, 5, 3); h.Set(10, 4, task ? 3 : 1);
         h.Set(432, 4, 0xF); h.Set(428, 4, 0xF);
         a::Asm ms;
         if (task) ms << read(10, 0) << a::Isetp(4, a::r(10), a::imm(0), 5, false) << a::Exit().If(4) << read(11, 16);
@@ -238,7 +238,7 @@ int main() {
             th.Set(0, 5, 1); th.Set(5, 5, 3); th.Set(10, 4, 1);
             r.Program(kPrograms + 0x5000, &th, ts);
             r.Shader(1, 1, kPrograms + 0x5000, 0);
-            r.Shader(2, 2, kPrograms + 0x3000, 1);
+            r.Shader(3, 3, kPrograms + 0x3000, 2);
         } else r.Shader(1, 1, kPrograms + 0x3000, 0);
         r.Shader(4, 4, kPrograms + 0x4000, 3);
         r.Inc(0, 0x114C, {1, 4u | 3u << 4 | 1u << 13, 4u << 20, 1u | 1u << 12 | 1u << 22}); // SET_MESH_CONTROL, SET_MESH_SHADER_A, _B, SET_MESH_INIT_SHADER

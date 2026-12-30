@@ -5,6 +5,7 @@
 // Original NEXUS code.
 #pragma once
 #include <atomic>
+#include <condition_variable>
 #include <chrono>
 #include <deque>
 #include <memory>
@@ -103,6 +104,17 @@ private:
 
     Request req_;
     std::thread thread_;
+    // The computer comes first: when its memory runs out for some seconds, the game is ended, before nothing answers any more.
+    struct MemoryGuard {
+        explicit MemoryGuard(Session& s);
+        ~MemoryGuard();
+        Session& session;
+        std::mutex m;
+        std::condition_variable wake;
+        bool end = false;
+        std::thread t;
+    };
+    std::atomic<bool> out_of_memory_{false};
     std::atomic<bool> stop_{false}, suspended_{false}, background_{false}, reveal_{false}, focus_{false}, shown_{false}, ready_{false};
     std::atomic<u64> frames_{0}, home_{0}, full_presses_{0}, record_{0}, shots_{0}, shot_failures_{0}, shots_wanted_{0};
     std::atomic<int> volume_{100};

@@ -10,6 +10,7 @@
 #include <tuple>
 
 #include "common/host_alloc.h"
+#include "common/host_stats.h"
 #include "gpu/gpu.h"
 #include "gpu/shader/global_bases.h"
 #include "gpu/shader/spirv.h"
@@ -22,6 +23,7 @@ std::string Hex(u64 v) {
     std::snprintf(b, sizeof b, "0x%llX", static_cast<unsigned long long>(v));
     return b;
 }
+constexpr u64 kLateStays = 200'000; // operations: some minutes
 constexpr VkDeviceSize kScratchBytes = 64 * 1024;
 // Bytes of a table with `n` ranges (always room for one: the shaders read e[1..3] when it is empty).
 VkDeviceSize TableBytes(size_t n) { return 16 + 8 * (1 + 3 * std::max<size_t>(n, 1)); }
@@ -104,8 +106,35 @@ bool GuestMemoryView::Find(u64 gpu_addr, u64 size, VkBuffer& buffer, VkDeviceSiz
     return true;
 }
 
+void GuestMemoryView::Measure() {
+    const auto now = std::chrono::steady_clock::now();
+    if (fixed_ || (budget_ && now - measured_ < std::chrono::milliseconds(500))) return;
+    measured_ = now;
+    constexpr u64 GiB = u64{1} << 30;
+    const u64 installed = HostStats::Installed(), left = HostStats::Free();
+    most_ = installed ? std::clamp<u64>(installed / 5, GiB, 6 * GiB) : 2 * GiB;
+    // little left: half of it, very little: an eighth; and back only when there is clearly more again
+    u64 now_is = most_;
+    if (installed && left) {
+        const u64 little = std::min<u64>(installed / 10, 2 * GiB), least = little / 2;
+        if (left < least || (budget_ && budget_ < most_ / 4 && left < little)) now_is = most_ / 8;
+        else if (left < little || (budget_ && budget_ < most_ && left < 2 * little)) now_is = most_ / 2;
+    }
+    if (now_is == budget_) return;
+    if (budget_ && now_is < budget_) changed_ = true; // (what is too much goes now)
+    budget_ = now_is;
+}
+void GuestMemoryView::Touch(u64 gpu_addr, u64 size) {
+    const u64 first = gpu_addr >> kStep, last = (gpu_addr + size - 1) >> kStep;
+    if (first == last && first == touched_ && op_ == touched_op_) return;
+    for (u64 k = first; k <= last; ++k) if (const auto it = wanted_.find(k); it != wanted_.end()) it->second = std::max(it->second, op_);
+    touched_ = last;
+    touched_op_ = op_;
+}
 void GuestMemoryView::BeginOperation() {
     prepared_ = nullptr;
+    ++op_;
+    if (!(op_ & 63)) Measure();
     for (Import& i : leaving_) {
         dev_.DestroyBuffer(i.buf, std::move(i.owner)); // (after the work so far) the memory is released, then the owner
     }
@@ -114,7 +143,11 @@ void GuestMemoryView::BeginOperation() {
 void GuestMemoryView::Want(const AddressSpace& as, u64 gpu_addr, u64 size) {
     if (!size) return;
     if (as_ != &as) { wanted_.clear(); as_ = &as; as_generation_ = 0; changed_ = true; }
-    for (u64 k = gpu_addr >> kStep; k <= (gpu_addr + size - 1) >> kStep; ++k) changed_ |= wanted_.insert(k).second;
+    for (u64 k = gpu_addr >> kStep; k <= (gpu_addr + size - 1) >> kStep; ++k) {
+        const auto [it, fresh] = wanted_.try_emplace(k, op_);
+        if (!fresh) it->second = std::max(it->second, op_);
+        changed_ |= fresh;
+    }
 }
 u64 GuestMemoryView::Reach(AddressSpace& as, u64 gpu_addr, u64 size) {
     VkBuffer b;
@@ -123,7 +156,7 @@ u64 GuestMemoryView::Reach(AddressSpace& as, u64 gpu_addr, u64 size) {
 }
 bool GuestMemoryView::Reach(AddressSpace& as, u64 gpu_addr, u64 size, VkBuffer& buffer, VkDeviceSize& offset) {
     if (!Prepare(as).empty()) return false;
-    if (Find(gpu_addr, size, buffer, offset)) return true;
+    if (Find(gpu_addr, size, buffer, offset)) { Touch(gpu_addr, size); return true; }
     Want(as, gpu_addr, size);
     return changed_ && Prepare(as).empty() && Find(gpu_addr, size, buffer, offset);
 }
@@ -139,7 +172,7 @@ bool GuestMemoryView::Reach(AddressSpace& as, u64 gpu_addr, u64 size, std::vecto
             out.push_back({e->buffer, e->offset + in, n});
             done += n;
         }
-        if (done == size) return true;
+        if (done == size) { Touch(gpu_addr, size); return true; }
         out.resize(before);
         if (turn) break;
         Want(as, gpu_addr, size);
@@ -153,6 +186,7 @@ void GuestMemoryView::LookForMisses(const AddressSpace& as) {
         const u64 at = missed[k];
         if (!at || wanted_.count(at >> kStep) || !as.Find(at)) continue;
         Want(as, at, 1);
+        wanted_[at >> kStep] = op_ + kLateStays; // (nobody else says that it is still used)
         ++late_;
     }
 }
@@ -163,7 +197,7 @@ std::string GuestMemoryView::Prepare(AddressSpace& as) {
     if (!scratch_.buffer) {
         if (!dev_.CreateBuffer(kScratchBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, true, scratch_, why, true)) return why;
     }
-    if (as_ == &as && !all_) LookForMisses(as);
+    if (as_ == &as && !took_all_) LookForMisses(as);
     std::memset(scratch_.map, 0, shader::kMissesAt + 8 * shader::kMisses); // (what goes nowhere goes to its first words)
     if (as_ != &as) Want(as, 0, 1);
     // the same address space, unchanged, with unchanged guest memories: the table stands
@@ -229,6 +263,11 @@ std::string GuestMemoryView::BuildTable(AddressSpace& as) {
     struct Part { const u8* alloc; u64 alloc_size, off, size, guest; std::shared_ptr<const void> owner; bool shared; };
     std::vector<Part> parts;
     std::vector<HostRun> runs;
+    if (all_) {
+        u64 mapped = 0;
+        for (const auto& [at, m] : as.mappings()) if (!m.memory->Registers()) mapped += m.size;
+        took_all_ = mapped <= budget_ || !caps.direct_images; // (more than that: what is asked for, and what programs miss)
+    }
     for (const auto& [gpu_base, m] : as.mappings()) {
         // the generation is read before the runs: a change while they are read rebuilds next time
         const GuestMemory* mem = m.memory.get();
@@ -244,7 +283,7 @@ std::string GuestMemoryView::BuildTable(AddressSpace& as) {
             u64 off = static_cast<u64>(r.host - r.alloc), left = r.size, guest = gpu_base + (r.addr - m.cpu_addr);
             for (u64 n; left; off += n, left -= n, guest += n) { // (one longer than a piece: in several, each of them in one piece)
                 n = r.size > piece ? std::min(left, piece - off % piece) : left;
-                if (!all_) { // the steps that are wanted, as long as they follow each other
+                if (!took_all_) { // the steps that are wanted, as long as they follow each other
                     const auto step_end = [&](u64 at) { return ((at >> kStep) + 1) << kStep; };
                     const bool want = wanted_.count(guest >> kStep) != 0;
                     u64 to = step_end(guest);
@@ -256,7 +295,57 @@ std::string GuestMemoryView::BuildTable(AddressSpace& as) {
             }
         }
     }
+    if (!took_all_) { // more than the budget: the steps that were not asked for the longest go, a quarter more than they must
+        u64 bytes = 0;
+        for (const Part& p : parts) bytes += p.size;
+        if (bytes > budget_) {
+            std::unordered_map<u64, u64> of; // bytes of each step
+            for (const Part& p : parts)
+                for (u64 at = p.guest; at < p.guest + p.size;) {
+                    const u64 to = std::min(((at >> kStep) + 1) << kStep, p.guest + p.size);
+                    of[at >> kStep] += to - at;
+                    at = to;
+                }
+            std::vector<std::pair<u64, u64>> age; // (last asked for, step)
+            for (const auto& [step, op] : wanted_) if (op != op_) age.emplace_back(op, step);
+            std::sort(age.begin(), age.end());
+            for (const auto& [op, step] : age) {
+                if (bytes <= budget_ / 4 * 3) break;
+                bytes -= std::min(bytes, of[step]);
+                wanted_.erase(step);
+                ++given_back_;
+            }
+            std::vector<Part> stay;
+            for (const Part& p : parts)
+                for (u64 at = p.guest; at < p.guest + p.size;) {
+                    const bool is = wanted_.count(at >> kStep) != 0;
+                    u64 to = ((at >> kStep) + 1) << kStep;
+                    while (to < p.guest + p.size && (wanted_.count(to >> kStep) != 0) == is) to += u64{1} << kStep;
+                    to = std::min(to, p.guest + p.size);
+                    if (is) { Part q = p; q.off += at - p.guest; q.size = to - at; q.guest = at; stay.push_back(std::move(q)); }
+                    at = to;
+                }
+            parts = std::move(stay);
+            // pieces of which less than half stays go too, and what stays of them is taken in anew
+            for (auto it = imports_.begin(); it != imports_.end();) {
+                const auto& [alloc, start, size] = it->first;
+                u64 stays = 0;
+                for (const Part& p : parts) if (p.alloc == alloc) {
+                    const u64 lo = std::max(p.off, start), hi = std::min(p.off + p.size, start + size);
+                    if (lo < hi) stays += hi - lo;
+                }
+                if (stays && (size <= kWhole || stays * 2 >= size)) { ++it; continue; }
+                leaving_.push_back(std::move(it->second));
+                it = imports_.erase(it);
+            }
+        }
+    }
     std::sort(parts.begin(), parts.end(), [](const Part& a, const Part& b) { return std::tie(a.alloc, a.off) < std::tie(b.alloc, b.off); });
+    // Never much more than the budget, whatever one operation asks for: the rest reads zeros there, and is told.
+    u64 held = 0;
+    for (const auto& [key, imp] : imports_) held += imp.buf.size;
+    const u64 limit = budget_ + budget_ / 2;
+    bool cleared = false;
     // Only what is mapped is taken in, in steps of `grain_`: a driver keeps all that it takes in the computer's memory, used or not,
     // and most of a game's heap is not for the graphics card. Small allocations go whole (many blocks share one).
     const auto wanted = [&](const Part& p) {
@@ -289,6 +378,19 @@ std::string GuestMemoryView::BuildTable(AddressSpace& as) {
             }
             Import made;
             std::string why;
+            if (held + size > limit && !cleared) { // (what no part is in any more does not count)
+                cleared = true;
+                for (const Part& p : parts) if (const auto h = holder(p); h != imports_.end()) h->second.used = true;
+                ReleaseUnused();
+                held = 0;
+                for (const auto& [key, imp] : imports_) held += imp.buf.size;
+            }
+            if (held + size > limit) {
+                refused += first.size;
+                left_out = "the limit for a computer with this much memory";
+                ++k;
+                continue;
+            }
             if (!dev_.ImportHost(const_cast<u8*>(first.alloc) + from, size, made.buf, why)) {
                 if (imports_.empty()) return "global memory: importing guest memory: " + why;
                 refused += first.size; // (the rest still works)
@@ -296,6 +398,7 @@ std::string GuestMemoryView::BuildTable(AddressSpace& as) {
                 ++k;
                 continue;
             }
+            held += size;
             made.owner = first.owner;
             it = imports_.emplace(std::tuple{first.alloc, from, size}, std::move(made)).first;
         }

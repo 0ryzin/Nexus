@@ -803,7 +803,7 @@ private:
             mesh.vertices = Bits(a, 12, 4);
             mesh.primitives = Bits(a, 22, 13);
             mesh.corners = kind == 0 ? 1 : kind == 1 ? 2 : 3;
-            if (d_stage(2)) mesh.payload_words = 32 * std::max(Bits(i, 20, 12), Bits(i, 30, 22));
+            if (d_stage(3)) mesh.payload_words = 32 * std::max(Bits(i, 20, 12), Bits(i, 30, 22));
             u32 words[20];
             shader::ShaderHeader h;
             if (d_stage(4)) {
@@ -811,7 +811,7 @@ private:
                 mesh.of_primitive = shader::OutputMap(h);
             }
         }
-        const bool own_control = d_stage(3) && !d_stage(2); // tessellation with the levels of the registers
+        const bool own_control = !d.mesh && d_stage(3) && !d_stage(2); // tessellation with the levels of the registers
         d.fills_rectangles = !d.mesh && FillsRectangles(d, feedback, c);
         for (u32 j = 0; j < 6; ++j) {
             const bool ours = (j == 4 && d.fills_rectangles) || (j == 2 && own_control);
@@ -820,14 +820,14 @@ private:
             const u32 type = Bits(sh, 7, 4);
             if ((j == 0) != (type == 0)) return c.Gap("GPU channel error: a program of type " + std::to_string(type) + " in pipeline slot " + std::to_string(j));
             if (type > 5) return c.Gap("GPU channel error: pipeline program type " + std::to_string(type));
-            if (d.mesh && (j == 0 || j == 3)) return c.Gap("draw: a mesh program with a program in slot " + std::to_string(j));
+            if (d.mesh && (j == 0 || j == 2)) return c.Gap("draw: a mesh program with a program in slot " + std::to_string(j));
             if (d.mesh && j == 4) continue; // (only its header counts)
             static const shader::SpirvStage kStage[6] = {shader::SpirvStage::Vertex, shader::SpirvStage::Vertex, shader::SpirvStage::TessControl,
                                                          shader::SpirvStage::TessEval, shader::SpirvStage::Geometry, shader::SpirvStage::Fragment};
             DrawStage& st = d.stages[j];
             st.enabled = true;
             st.stage = kStage[type];
-            if (d.mesh && j < 5) st.stage = j == 1 && d_stage(2) ? shader::SpirvStage::Task : shader::SpirvStage::Mesh;
+            if (d.mesh && j < 5) st.stage = j == 1 && d_stage(3) ? shader::SpirvStage::Task : shader::SpirvStage::Mesh;
             st.program_address = ProgramAt(j);
             st.binding_group = Bits(regs_[(0x2010 + j * 64) / 4], 2, 0);   // SET_PIPELINE_BINDING(j)
             if (st.binding_group >= 5) return c.Gap("GPU channel error: binding group " + std::to_string(st.binding_group));
@@ -903,7 +903,7 @@ private:
             }
             if (d.mesh && j == 5)
                 for (u32 at : mesh.of_primitive) if (shader::Varying(at)) iface.per_primitive[(at - 0x80) / 128] |= 1u << (at - 0x80) / 4 % 32;
-            const u32 last_vtg = d.mesh ? (d_stage(2) ? 2u : 1u) : d_stage(4) ? 4u : d_stage(3) ? 3u : 1u;
+            const u32 last_vtg = d.mesh ? (d_stage(3) ? 3u : 1u) : d_stage(4) ? 4u : d_stage(3) ? 3u : 1u;
             const bool points = d.mesh ? d.topology == 0 : j == 4 && !PassesThrough(*code) ? ReadOutputTopology(*code) == 1 : j == 3 ? Bits(regs_[0x320 / 4], 9, 8) == 0 : d.topology == 0;
             if (j == last_vtg) {
                 if (feedback)

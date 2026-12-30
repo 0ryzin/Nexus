@@ -19,7 +19,14 @@
 #include <fstream>
 #include <map>
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#endif
+
 #include "audio/core.h"
+#include "common/host_stats.h"
 #include "common/png.h"
 #include "fs/keys.h"
 #include "fs/storage.h"
@@ -162,7 +169,10 @@ Session::~Session() {
     if (thread_.joinable()) thread_.join();
 }
 void Session::Start() { thread_ = std::thread([this] {
-    Run();
+    {
+        MemoryGuard guard(*this);
+        Run();
+    }
     CountPlay(true);
     play_log_.reset();
     perf_.Close();
@@ -173,6 +183,30 @@ void Session::Start() { thread_ = std::thread([this] {
     std::lock_guard<std::mutex> g(m_);
     pads_.reset();
 }); }
+Session::MemoryGuard::MemoryGuard(Session& s) : session(s), t([this] {
+#ifdef _WIN32
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+#endif
+    constexpr auto kEach = std::chrono::milliseconds(250);
+    constexpr double kLong = 5; // seconds: a large file that is read, or another program that starts, is no reason
+    double low = 0;
+    auto last = clock::now();
+    std::unique_lock<std::mutex> l(m);
+    while (!wake.wait_for(l, kEach, [this] { return end; })) {
+        const auto now = clock::now();
+        // (when the computer already stands still, this thread seldom gets its turn: the time counts, not the turns)
+        low = HostStats::Exhausted() ? low + std::chrono::duration<double>(now - last).count() : 0;
+        last = now;
+        if (low < kLong || session.stop_) continue;
+        session.out_of_memory_ = true;
+        session.stop_ = true;
+    }
+}) {}
+Session::MemoryGuard::~MemoryGuard() {
+    { std::lock_guard<std::mutex> l(m); end = true; }
+    wake.notify_all();
+    t.join();
+}
 void Session::Stop() {
     std::lock_guard<std::mutex> g(m_);
     if (state_ == "starting" || state_ == "running") state_ = "stopping";
@@ -895,7 +929,8 @@ void Session::Run() {
                           std::to_string(w.write.load()) + ", for reports " + std::to_string(w.report.load()) + ", all " + std::to_string(device->waits()) + "; pipelines made without optimisation first " + std::to_string(renderer->pipeline_cache().quick()) + " (" + std::to_string(renderer->pipeline_cache().quick_ns() / 1000000) + " ms); batches " + std::to_string(device->batches()) + ", signals that shared one " + std::to_string(renderer->signals_held()) + ", sent because the card was idle " + std::to_string(renderer->kept_busy()) + "; pictures put in order there: " + std::to_string(renderer->tiler().moved) + "; reads in place that would have waited: " + std::to_string(renderer->spared.load()) + renderer->WaitedMostFor() + "\nwritten back to the game's memory through the processor:" + renderer->BackMostFor() +
                 "\nthe graphics card's time, by the program at work:" + device->BusyMostFor() +
                 "\nimages in the card's memory: used " + std::to_string(renderer->surface_cache().mirrored) + ", filled " + std::to_string(renderer->surface_cache().mirror_uploads) + ", sent to the processor ahead " + std::to_string(renderer->surface_cache().sent_ahead) + "; guest memory for programs: " +
-                std::to_string(renderer->guest_view().late()) + " parts asked for late" + (renderer->guest_view().all_for() ? ", all of it because of a program that writes anywhere" : ""); }
+                std::to_string(renderer->guest_view().late()) + " parts asked for late" + (renderer->guest_view().all_for() ? ", all of it asked for because of a program that writes anywhere" : "") + ", " +
+                std::to_string(renderer->guest_view().given_back()) + " parts given back for others, at most " + std::to_string(renderer->guest_view().budget() >> 20) + " MiB"; }
             c.gpu_busy_ns = device->busy_ns();
             c.batches = device->batches();
             c.draws = perf_draws_;
@@ -991,6 +1026,10 @@ void Session::Run() {
         rt.LeaveTo(opt);
         program = next;
         fresh = true;
+    }
+    if (out_of_memory_) {
+        Missing("(the game was ended) the computer's memory ran out");
+        return Fail("memory", "your computer ran out of memory, so NEXUS ended the game before the whole computer could stop responding. Close other programs and start it again.");
     }
     SetState("stopped");
 }

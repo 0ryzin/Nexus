@@ -663,6 +663,19 @@ private:
         SetD(U(Opcode::Or, {low, U(Opcode::Shl, {high, ImmU(16)})}));
         return true;
     }
+    // F2IP.U8: the second operand's integer in the low byte, the first's above it, saturated (which operand goes where, and that the
+    // rounding is in bits 79:78: facts from the Lichii engine).
+    bool F2ip() {
+        if (i_.Bits(64, 8) != 255 || i_.Bits(72, 6)) return Unsupported("two floats to bytes with a mode or a third operand");
+        const auto byte = [&](const Src& s) {
+            const u32 r = Emit(Opcode::FRound, Type::F32, {Fl(s)}, i_.Bits(78, 2));
+            const u32 n = Emit(Opcode::CvtFToU, Type::U32, {r});
+            return Sel(Cmp(I_Lt, n, ImmU(255)), n, ImmU(255));
+        };
+        const u32 low = byte(B2()), high = byte(A());
+        SetD(U(Opcode::Or, {low, U(Opcode::Shl, {high, ImmU(8)})}));
+        return true;
+    }
     bool FchkDivide() {
         if (i_.Bits(76, 6) & 0xF) return Unsupported("a check other than DIVIDE");
         SetP(81, SlowDivide(U(Fl(A())), U(Fl(B()))));
@@ -1248,6 +1261,7 @@ private:
         case 0x3B: case 0x3C: return Unsupported("a matrix instruction, not translated yet"); // LDSM, HMMA: Compute::NetworkStandIn looks for these words
         case 0x3E: return F2fp();
         case 0x40: return Hmnmx2();
+        case 0x43: return F2ip();
         case 0x45: return I2fp();
         case 0x100: return Flo();
         case 0x101: return Brev();

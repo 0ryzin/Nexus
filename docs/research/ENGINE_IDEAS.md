@@ -58,7 +58,7 @@ Taken as ideas for build 26, written from scratch: work for the card collected i
 From NVIDIA's open-gpu-doc (clc797.h) and from Lichii's notes and comments (NX2_NOTES.md row 89; the comments of its emit_spirv_mesh.cpp and lower_to_maxwell.h). Nothing of its code is taken. In NEXUS since test build 30 (`SpirvStage::Task`, `Mesh`; `gpu/shader/spirv.cpp`, "task and mesh programs"; `test_vk_ampere` scene 1b): programs keep what they write as memory in what their threads share, and hand it on
   when all threads have ended. Not tried with a game.
 
-- While SET_MESH_CONTROL (0x114C) is on, the task program is in the vertex slot and the mesh program in the first tessellation slot (without a task program: the vertex slot); a geometry program of a header only gives the outputs of a primitive.
+- While SET_MESH_CONTROL (0x114C) is on, the task program is in the vertex slot and the mesh program in the second tessellation slot, number 3 (until test build 30 NEXUS looked in the first one, and drew nothing of any such pair; without a task program: the vertex slot); a geometry program of a header only gives the outputs of a primitive.
   A draw's vertex count is the number of task (or mesh) groups.
 - SET_MESH_SHADER_A 0x1150: topology 3:0, most vertices 12:4, most primitives 22:13. SET_MESH_SHADER_B 0x1154: lines of shared memory 16:8, threads 25:20. SET_MESH_INIT_SHADER 0x1158: threads 5:0, lines of local buffer 20:12,
   lines handed to the mesh stage 30:22. A line is 128 bytes.

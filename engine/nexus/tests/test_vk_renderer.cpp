@@ -4645,6 +4645,24 @@ int main(int argc, char** argv) {
         st = view.stats();
         CHECK(e.empty() && view.Find(kAt + 10 * MiB, 4) == before && view.Find(kAt + 12 * MiB, 58 * MiB) && st.imported_bytes == 66 * MiB, "a heap taken in: more of it (%llu KiB in %llu)", (unsigned long long)(st.imported_bytes >> 10), (unsigned long long)st.imports);
         view.Reset();
+        if (dev->caps().direct_images) { // a budget: what was not asked for the longest goes, and comes back when it is asked for
+            map(74, 226); map(301, 211);
+            view.SetBudget(200 * MiB);
+            for (u64 at = 10; at + 2 <= 512; at += 8) {
+                view.BeginOperation();
+                CHECK(view.Reach(as, kAt + 32 * MiB, 4) && view.Reach(as, kAt + at * MiB, MiB) && view.stats().imported_bytes <= 300 * MiB, "a budget: at %llu MiB, %llu MiB", (unsigned long long)at, (unsigned long long)(view.stats().imported_bytes >> 20));
+            }
+            CHECK(view.given_back() > 4 && !view.Find(kAt + 100 * MiB, 4) && view.Find(kAt + 32 * MiB, 4), "a budget: %llu steps went", (unsigned long long)view.given_back());
+            view.WantAll(1); // a program that can write anywhere does not have all of it taken in either
+            view.BeginOperation();
+            CHECK(view.Prepare(as).empty() && view.stats().imported_bytes <= 300 * MiB && view.Reach(as, kAt + 100 * MiB, 4), "a budget: everything asked for");
+            view.BeginOperation();
+            CHECK(view.Reach(as, kAt + 10 * MiB, 500 * MiB) == 0 && view.stats().imported_bytes <= 300 * MiB && !view.left_out.empty(), "a budget: one operation that wants more");
+            view.SetBudget(1024 * MiB);
+            view.BeginOperation();
+            CHECK(view.Prepare(as).empty() && view.Find(kAt + 10 * MiB, 4) && view.Find(kAt + 500 * MiB, 4) && view.left_out.empty(), "a budget: all of it, when there is room");
+            view.Reset();
+        }
     }
     if (dev->busy_ns()) { // the clock: draws and launches by their programs
         const std::string most = dev->BusyMostFor();

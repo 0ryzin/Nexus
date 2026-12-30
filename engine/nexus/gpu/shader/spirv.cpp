@@ -1602,7 +1602,8 @@ public:
         of_vertex_ = OutputMap(p_.header);
         for (u32 a : of_vertex_) if (a != 0x64 && a != 0x68 && a != 0x60 && !const_cast<std::set<u32>&>(p_.outputs).count(a)) { error = "a mesh program's outputs are not told"; return false; }
         stage_out_words_ = 32 * (Lines(s.vertices, of_vertex_.size()) + Lines(s.primitives, s.of_primitive.size()));
-        if (!stage_out_words_) { error = "a mesh program without outputs"; return false; }
+        if (!stage_out_words_) { error = "a mesh program without outputs (" + std::to_string(s.vertices) + " vertices, " + std::to_string(s.primitives) + " primitives, " + std::to_string(s.corners) + " corners, " + std::to_string(s.threads) +
+                    " threads, " + std::to_string(s.payload_words) + " words of payload; a header of type " + std::to_string(static_cast<u32>(p_.header.shader_type)) + ")"; return false; }
         stage_out_ = global(ScWorkgroup, m.Array(ut, stage_out_words_));
         map_words_ = s.primitives * s.corners;
         map_ = global(ScWorkgroup, m.Array(ut, map_words_)); // (a word for each corner: threads write bytes side by side)

@@ -2486,7 +2486,7 @@ public:
             // Invocation info: the number of the primitive's vertices is in bits 23:16 (compilers bound the index of a vertex
             // with it, and compute ISBERD's operand as (info & 0xff) * (that number) + index). The low bits read as 0, as NEXUS
             // models a vertex's handle as its index. (Where the number is: a fact taken from the Lichii engine.)
-        } else if (sr == 0x00 && Stage() == ShaderType::Tessellation) {
+        } else if (sr == 0x00 && Stage() == ShaderType::Tessellation && !compute) {
             // nouveau reads the tessellation coordinate as an output attribute with the lane id as
             // its vertex: only that use is allowed (the value itself is not modelled)
             SetReg(insn_.rd, ImmU(0));

@@ -1039,7 +1039,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     const bool has_vertex = d.stages[1].enabled, has_pixel = d.stages[5].enabled;
     const bool tess = !d.mesh && (d.stages[2].enabled || d.stages[3].enabled), geometry = d.stages[4].enabled;
     if (!has_vertex) return "renderer: a draw without a vertex program";
-    const u32 last_stage = d.mesh ? (d.stages[2].enabled ? 2 : 1) : geometry ? 4 : d.stages[3].enabled ? 3 : 1; // the last program before rasterisation
+    const u32 last_stage = d.mesh ? (d.stages[3].enabled ? 3 : 1) : geometry ? 4 : d.stages[3].enabled ? 3 : 1; // the last program before rasterisation
     const shader::CompiledShader* const last = d.stages[last_stage].shader.get();
     // (without a pixel program what a draw writes to colour targets is undefined: they are left as they are, and the
     // draw is one of depth and stencil only)

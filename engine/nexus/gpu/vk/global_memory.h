@@ -19,11 +19,13 @@
 //   maxMemoryAllocationSize is refused with both sizes named.
 #pragma once
 
+#include <chrono>
 #include <map>
 #include <memory>
 #include <set>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -35,7 +37,7 @@ namespace nexus::gpu::vk {
 
 class GuestMemoryView {
 public:
-    explicit GuestMemoryView(Device& dev) : dev_(dev), all_(!dev.caps().direct_images) {} // (programs leave no addresses behind there)
+    explicit GuestMemoryView(Device& dev) : dev_(dev), all_(!dev.caps().direct_images) { Measure(); } // (programs leave no addresses behind there)
     ~GuestMemoryView();
     GuestMemoryView(const GuestMemoryView&) = delete;
     GuestMemoryView& operator=(const GuestMemoryView&) = delete;
@@ -49,7 +51,14 @@ public:
     // rest is not in the table, and a program that gets there all the same (through a pointer that could not be traced) reads zeros
     // and leaves the address behind: that part is there from the next operation on.
     void Want(const AddressSpace& as, u64 gpu_addr, u64 size);
+    // (a program that can write anywhere: everything, as long as that is within the budget)
     void WantAll(u64 program) { if (!all_) { all_ = changed_ = true; all_for_ = program; } }
+    // How much may be taken in. What is taken in cannot be moved to the disk by the system, and takes room even where the game never
+    // used it: a program that writes anywhere had all of a Switch 2 game's 7 GB taken in, and a computer with 16 GB stood still.
+    // What was not asked for the longest goes first. The budget is a part of the computer's memory, and less when that runs out.
+    u64 budget() const { return budget_; }
+    void SetBudget(u64 bytes) { budget_ = most_ = bytes; fixed_ = true; changed_ = true; }
+    u64 given_back() const { return given_back_; } // steps that went for others
     // Find, after asking for it.
     u64 Reach(AddressSpace& as, u64 gpu_addr, u64 size);
     bool Reach(AddressSpace& as, u64 gpu_addr, u64 size, VkBuffer& buffer, VkDeviceSize& offset);
@@ -89,7 +98,13 @@ private:
     const Entry* At(u64 gpu_addr, u64 size) const;
     void LookForMisses(const AddressSpace& as);
     static constexpr u32 kStep = 25; // log2 of the steps
-    std::set<u64> wanted_;           // GPU addresses >> kStep, of as_
+    std::unordered_map<u64, u64> wanted_; // GPU addresses >> kStep, of as_ -> the operation that last asked for it
+    void Touch(u64 gpu_addr, u64 size);
+    void Measure();                  // the budget, by the memory that the computer has left
+    u64 op_ = 1, touched_ = ~u64{0}, touched_op_ = 0;
+    u64 budget_ = 0, most_ = 0, given_back_ = 0;
+    bool fixed_ = false, took_all_ = false;
+    std::chrono::steady_clock::time_point measured_{};
     std::vector<Import> leaving_;    // not used any more; the operation that goes on can still name them
     bool changed_ = false;
     u64 all_for_ = 0, late_ = 0;
