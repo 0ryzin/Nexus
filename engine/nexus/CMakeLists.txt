@@ -228,7 +228,7 @@ set_tests_properties(vk_renderer_prebuilt PROPERTIES TIMEOUT 1500 SKIP_RETURN_CO
 add_test(NAME vk_renderer_tracked COMMAND test_vk_renderer)
 set_tests_properties(vk_renderer_tracked PROPERTIES ENVIRONMENT NEXUS_TEST_TRACKED=1 SKIP_RETURN_CODE 77)
 add_test(NAME vk_renderer_swapped COMMAND test_vk_renderer) # GPU memory mapped page by page, each two swapped
-set_tests_properties(vk_renderer_swapped PROPERTIES ENVIRONMENT "NEXUS_TEST_TRACKED=1;NEXUS_TEST_SWAPPED=1" SKIP_RETURN_CODE 77)
+set_tests_properties(vk_renderer_swapped PROPERTIES ENVIRONMENT "NEXUS_TEST_TRACKED=1;NEXUS_TEST_SWAPPED=1;NEXUS_VK_CAREFUL=1" SKIP_RETURN_CODE 77)
 add_test(NAME vk_renderer_blocks COMMAND test_vk_renderer) # guest memory in many small pieces
 set_tests_properties(vk_renderer_blocks PROPERTIES ENVIRONMENT "NEXUS_TEST_TRACKED=1;NEXUS_TEST_BLOCKS=1" SKIP_RETURN_CODE 77)
 add_test(NAME vk_renderer_pieces COMMAND test_vk_renderer) # textures sent ahead of their operation
