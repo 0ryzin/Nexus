@@ -667,7 +667,7 @@ private:
     // F2IP.U8: the second operand's integer in the low byte, the first's above it, saturated (which operand goes where, and that the
     // rounding is in bits 79:78: facts from the Lichii engine).
     bool F2ip() {
-        if (i_.Bits(64, 8) != 255 || i_.Bits(72, 6)) return Unsupported("two floats to bytes with a mode or a third operand");
+        if (i_.Bits(64, 8) != 255 || i_.Bits(72, 6)) return Unsupported("two floats to bytes with a mode or a third operand (mode " + Hex(i_.Bits(72, 6)) + ", third R" + std::to_string(i_.Bits(64, 8)) + ", rounding " + std::to_string(i_.Bits(78, 2)) + ")");
         const auto byte = [&](const Src& s) {
             const u32 r = Emit(Opcode::FRound, Type::F32, {Fl(s)}, i_.Bits(78, 2));
             const u32 n = Emit(Opcode::CvtFToU, Type::U32, {r});
@@ -1280,7 +1280,7 @@ private:
         case 0x169: case 0x16A: return QueryLevel();
         case 0x16C: case 0x16D: return GradientSample();
         case 0x16F: case 0x170: return QueryTexture();
-        default: return Unsupported("not translated yet");
+        default: return Unsupported("not translated yet (operation " + Hex(i_.Op()) + ")");
         }
     }
     bool One() {
@@ -1344,9 +1344,9 @@ private:
             static const std::map<u32, u32> same = {{0x82, 0x02}, {0x85, 0x17}, {0x86, 0x06}, {0x87, 0x07}, {0x8C, 0x0C}, {0x90, 0x10}, {0x91, 0x11}, {0x92, 0x12}, {0x96, 0x16}, {0x99, 0x19}, {0x9A, 0x1A}, {0x9B, 0x1B}, {0x9C, 0x1C},
                                                      {0xA4, 0x24}, {0xA5, 0x25}, {0xA7, 0x27}, {0xBA, 0x3E}, {0xBD, 0x100}, {0xBE, 0x101}, {0xBF, 0x109}};
             const auto it = same.find(low);
-            return it == same.end() ? Unsupported("not translated yet") : Two(it->second);
+            return it == same.end() ? Unsupported("not translated yet (operation " + Hex(i_.Op()) + ")") : Two(it->second);
         }
-        return Form() ? Two(low) : Unsupported("not translated yet");
+        return Form() ? Two(low) : Unsupported("not translated yet (operation " + Hex(i_.Op()) + ")");
     }
 };
 

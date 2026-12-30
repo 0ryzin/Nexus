@@ -19,6 +19,8 @@ struct Lr { // what the restoration filters need of a unit
 };
 
 // Strides in samples. `p` points to samples: bytes or, in the tables for more than 8 bits, words.
+struct CdefPlace { u16 x, y; u8 dir, pri; }; // a block of 8x8 (4x4) samples of a plane, and what is done to it
+
 struct Dsp {
     // An eight-tap prediction of w x h into 16-bit words with kPredStride (rounding: after the first pass, after the second). fx, fy: the filters, or null for whole samples.
     // The source has 3 samples before and 4 after in each direction that has a filter.
@@ -40,6 +42,10 @@ struct Dsp {
     int (*direction)(const void* p, ptrdiff_t stride, int bits, u32* variance);
     // s: words, kCdefAway where nothing is; a block of w x h.
     void (*cdef)(const u16* s, ptrdiff_t sstride, void* d, ptrdiff_t dstride, int w, int h, int pri, int sec, int damping, int dir, int bits);
+    // The same for blocks of bytes that have all of their neighbours in the picture, many at once, straight from there: 8x8 of one
+    // plane, or (s2, d2 given) 4x4 of two planes that are filtered alike. Null: not here.
+    void (*cdef_inside)(const void* s, const void* s2, ptrdiff_t sstride, void* d, void* d2, ptrdiff_t dstride, const CdefPlace* at, int n, int sec, int damping);
+    void (*words)(const void* s, u16* d, int n); // samples as words
     // s: words with 3 samples and rows around; w up to 256 + 8, h up to 64.
     void (*restore)(const u16* s, ptrdiff_t sstride, void* d, ptrdiff_t dstride, int w, int h, const Lr& u, int bits);
 };

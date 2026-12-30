@@ -149,24 +149,39 @@ private:
             const int ypri = h_.cdef_y[idx][0] << up, ysec = h_.cdef_y[idx][1] << up, cpri = h_.cdef_uv[idx][0] << up, csec = h_.cdef_uv[idx][1] << up;
             const bool luma = ypri || ysec, chroma = planes_ > 1 && (cpri || csec);
             if (!luma && !chroma) continue;
-            bool have[3] = {};
-            u16 src[3][(64 + 6) * kS];
-            for (int r = row0; r < std::min(row0 + 16, h_.mi_rows); r += 2)
+            // which blocks, and how; those with all of their neighbours in the picture apart from the others
+            CdefPlace inside[2][64], edge[2][64];
+            int insides[2] = {}, edges[2] = {};
+            const int sx = Sx(1), sy = Sy(1), last_r = h_.mi_rows - 2, last_c = h_.mi_cols - 2;
+            const bool fast = d_.cdef_inside != nullptr, fast_chroma = fast && sx && sy, direction = ypri || (chroma && cpri);
+            for (int r = row0; r < std::min(row0 + 16, h_.mi_rows); r += 2) {
+                const Block* const* const b0 = &j_.blocks[static_cast<size_t>(r) * static_cast<size_t>(j_.stride4)];
+                const Block* const* const b1 = b0 + j_.stride4;
                 for (int c = c0; c < std::min(c0 + 16, h_.mi_cols); c += 2) {
-                    if (At(r, c).skip && At(r + 1, c).skip && At(r, c + 1).skip && At(r + 1, c + 1).skip) continue;
+                    if (b0[c]->skip && b1[c]->skip && b0[c + 1]->skip && b1[c + 1]->skip) continue;
                     u32 var = 0;
-                    const int dir = ypri || cpri ? d_.direction(In(j_.cur[0], c * 4, r * 4), j_.cur[0].stride, bits, &var) : 0;
-                    for (int p = 0; p < planes_; ++p) {
-                        if (p ? !chroma : !luma) continue;
-                        const int sx = Sx(p), sy = Sy(p), x0 = (c0 * 4) >> sx, y0 = (row0 * 4) >> sy;
-                        if (!have[p]) { have[p] = true; Around(p, x0, y0, 64 >> sx, 64 >> sy, src[p]); }
-                        int pri = p ? cpri : ypri, sec = p ? csec : ysec, dd = pri ? dir : 0;
-                        if (!p) { const int v = var >> 6 ? std::min(FloorLog2(var >> 6), 12) : 0; pri = var ? (pri * (4 + v) + 8) >> 4 : 0; }
-                        else if (pri) dd = Cdef_Uv_Dir[sx][sy][dir];
-                        const int x = (c * 4) >> sx, y = (r * 4) >> sy;
-                        d_.cdef(src[p] + (y - y0 + 3) * kS + 3 + x - x0, kS, In(j_.cdef[p], x, y), j_.cdef[p].stride, 8 >> sx, 8 >> sy, pri, sec, h_.cdef_damping + up - (p > 0), dd, bits);
+                    const int dir = direction ? d_.direction(In(j_.cur[0], c * 4, r * 4), j_.cur[0].stride, bits, &var) : 0;
+                    const bool in = r && c && r < last_r && c < last_c;
+                    if (luma) {
+                        const int v = var >> 6 ? std::min(FloorLog2(var >> 6), 12) : 0, pri = var ? (ypri * (4 + v) + 8) >> 4 : 0;
+                        (fast && in ? inside[0][insides[0]++] : edge[0][edges[0]++]) = {static_cast<u16>(c * 4), static_cast<u16>(r * 4), static_cast<u8>(ypri ? dir : 0), static_cast<u8>(pri)};
                     }
+                    if (chroma) (fast_chroma && in ? inside[1][insides[1]++] : edge[1][edges[1]++]) = {static_cast<u16>((c * 4) >> sx), static_cast<u16>((r * 4) >> sy), static_cast<u8>(cpri ? Cdef_Uv_Dir[sx][sy][dir] : 0), static_cast<u8>(cpri)};
                 }
+            }
+            const int damping = h_.cdef_damping + up;
+            if (insides[0]) d_.cdef_inside(j_.cur[0].at, nullptr, j_.cur[0].stride, j_.cdef[0].at, nullptr, j_.cdef[0].stride, inside[0], insides[0], ysec, damping);
+            if (insides[1]) d_.cdef_inside(j_.cur[1].at, j_.cur[2].at, j_.cur[1].stride, j_.cdef[1].at, j_.cdef[2].at, j_.cdef[1].stride, inside[1], insides[1], csec, damping - 1);
+            for (int p = 0; p < planes_; ++p) {
+                const int uv = p > 0, n = edges[uv], psx = Sx(p), psy = Sy(p), x0 = (c0 * 4) >> psx, y0 = (row0 * 4) >> psy;
+                if (!n) continue;
+                u16 src[(64 + 6) * kS];
+                Around(p, x0, y0, 64 >> psx, 64 >> psy, src);
+                for (int i = 0; i < n; ++i) {
+                    const CdefPlace& e = edge[uv][i];
+                    d_.cdef(src + (e.y - y0 + 3) * kS + 3 + e.x - x0, kS, In(j_.cdef[p], e.x, e.y), j_.cdef[p].stride, 8 >> psx, 8 >> psy, e.pri, uv ? csec : ysec, damping - uv, e.dir, bits);
+                }
+            }
         }
     }
     static constexpr int kS = 64 + 16;
@@ -211,33 +226,42 @@ private:
             for (int y = y0; y <= y1; ++y) { Enlarge(p, after, y, row.data()); P* const o = In(to, 0, y); for (int x = 0; x < pw; ++x) o[x] = static_cast<P>(row[static_cast<size_t>(x)]); }
             return;
         }
-        // the stripe with three rows above and below (there: before CDEF, and only two different ones) and three samples at the sides
-        const ptrdiff_t st = pw + 16;
-        std::vector<u16> all(static_cast<size_t>(st) * 72);
-        u16* const s = all.data() + 3 * st + 8;
-        for (int y = y0 - 3; y <= y1 + 3; ++y) {
-            int yy = Clip3(0, ph - 1, y);
-            const Buffer* b = &after;
-            if (yy < start) { yy = std::max(start - 2, yy); b = &j_.cur[p]; }
-            else if (yy > end) { yy = std::min(end + 2, yy); b = &j_.cur[p]; }
-            u16* const q = s + (y - y0) * st;
-            if (h_.superres) Enlarge(p, *b, yy, q);
-            else { const P* const i = In(*b, 0, yy); for (int x = 0; x < pw; ++x) q[x] = i[x]; }
-            for (int x = 1; x <= 4; ++x) { q[-x] = q[0]; q[pw - 1 + x] = q[pw - 1]; }
-        }
         const int size = h_.lr_size[p], rows = j_.unit_rows[p], cols = j_.unit_cols[p];
         // (a stripe lies in one row of units: those are 64 rows or a multiple high, with the same 8 rows taken off)
         const int ur = std::min(rows - 1, (y0 + (8 >> sy)) / size);
+        // the stripe with three rows above and below (there: before CDEF, and only two different ones) and three samples at the sides,
+        // where a unit is restored
+        const ptrdiff_t st = pw + 16;
+        if (words_.size() < static_cast<size_t>(st) * 72) words_.resize(static_cast<size_t>(st) * 72);
+        u16* const s = words_.data() + 3 * st + 8;
+        bool made = false; // (enlarged: all of the stripe at once)
         for (int k = 0; k < cols; ++k) {
             const int x0 = k * size, x1 = k == cols - 1 ? pw : x0 + size;
             const Lr& u = j_.units[p][static_cast<size_t>(ur * cols + k)];
             P* const o = In(to, x0, y0);
+            if (!u.type && !h_.superres) { for (int y = 0; y <= y1 - y0; ++y) std::memcpy(o + y * to.stride, In(after, x0, y0 + y), static_cast<size_t>(x1 - x0) * sizeof(P)); continue; }
+            if (!made) {
+                made = h_.superres;
+                const int from = std::max(0, x0 - 4), end_x = std::min(pw, x1 + 4);
+                for (int y = y0 - 3; y <= y1 + 3; ++y) {
+                    int yy = Clip3(0, ph - 1, y);
+                    const Buffer* b = &after;
+                    if (yy < start) { yy = std::max(start - 2, yy); b = &j_.cur[p]; }
+                    else if (yy > end) { yy = std::min(end + 2, yy); b = &j_.cur[p]; }
+                    u16* const q = s + (y - y0) * st;
+                    if (h_.superres) Enlarge(p, *b, yy, q);
+                    else d_.words(In(*b, from, yy), q + from, end_x - from);
+                    if (h_.superres || !from) for (int x = 1; x <= 4; ++x) q[-x] = q[0];
+                    if (h_.superres || end_x == pw) for (int x = 1; x <= 4; ++x) q[pw - 1 + x] = q[pw - 1];
+                }
+            }
             if (!u.type) { for (int y = 0; y <= y1 - y0; ++y) for (int x = 0; x < x1 - x0; ++x) o[y * to.stride + x] = static_cast<P>(s[y * st + x0 + x]); continue; }
             // the self guided filter looks at rows by their number within the stripe
             d_.restore(s + x0, st, o, to.stride, x1 - x0, y1 - y0 + 1, u, s_.bit_depth);
         }
     }
 
+    std::vector<u16> words_; // of a stripe
     Job& j_;
     const Header& h_;
     const Sequence& s_;

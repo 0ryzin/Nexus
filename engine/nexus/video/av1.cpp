@@ -167,7 +167,20 @@ struct Symbols {
         have = -15; // (the first bit of the value is 0, then 15 bits of the stream)
         Fill();
     }
-    void Fill() { while (have <= 40) { const u8 b = p < end ? *p++ : 0; window |= u64{static_cast<u8>(~b)} << (40 - have); have += 8; } }
+    void Fill() {
+        if (end - p >= 8) { // as many whole bytes as fit, at once (what is below them is there twice, the same both times)
+            u64 v;
+            std::memcpy(&v, p, 8);
+            if constexpr (std::endian::native == std::endian::little) v = __builtin_bswap64(v);
+            const int n = (48 - have) >> 3; // bytes
+            window |= (~v >> (64 - 8 * n)) << (48 - have - 8 * n);
+            p += n;
+            have += 8 * n;
+            return;
+        }
+        FillSlowly();
+    }
+    void FillSlowly() { while (have <= 40) { const u8 b = p < end ? *p++ : 0; window |= u64{static_cast<u8>(~b)} << (40 - have); have += 8; } }
     void Turn(u32 r) {
         const int k = std::countl_zero(r) - 16;
         range = r << k;
@@ -221,14 +234,76 @@ struct Symbols {
         return Get(cdf, 4);
 #endif
     }
-    template <size_t k> [[gnu::always_inline]] int S(u16 (&cdf)[k]) { if constexpr (k == 5) return Get4(cdf); else return Get(cdf, static_cast<int>(k) - 1); }
-    int Bool() {
+    // Of two values.
+    [[gnu::always_inline]] int Get2(u16* cdf) {
+        if (have < 16) Fill();
+        const u32 value = static_cast<u32>(window >> 48), c = cdf[0], cur = (((range >> 8) * ((32768u - c) >> 6)) >> 1) + 4;
+        const u32 one = value < cur, zero = one - 1; // (zero: all bits when it is not one)
+        window -= u64{cur & zero} << 48;
+        Turn(cur + ((range - 2 * cur) & zero));
+        if (adapt) {
+            const u32 count = cdf[2], rate = 4 + (count > 15) + (count > 31);
+            cdf[0] = static_cast<u16>(one ? c - (c >> rate) : c + ((32768 - c) >> rate));
+            cdf[2] = static_cast<u16>(count + (count < 32));
+        }
+        return static_cast<int>(one);
+    }
+    // Of n values, n up to 8 or up to 16 and known: as Get4, what lies behind the last one is left alone.
+#ifdef NEXUS_AV1_SSE2
+    template <int n> [[gnu::always_inline]] int GetMany(u16* cdf) {
+        constexpr int kParts = n > 8 ? 2 : 1;
+        struct alignas(16) Lanes { u16 v[16]; };
+        static constexpr auto kAdd = [] { Lanes t{}; for (int i = 0; i < n - 1; ++i) t.v[i] = static_cast<u16>(4 * (n - 1 - i)); return t; }();
+        static constexpr auto kOnes = [] { Lanes t{}; for (int i = 0; i < n - 1; ++i) t.v[i] = 0xFFFF; return t; }();
+        if (have < 16) Fill();
+        const __m128i r = _mm_set1_epi16(static_cast<i16>(range & 0xFF00)), value = _mm_set1_epi16(static_cast<i16>(window >> 48));
+        __m128i c[kParts], inverse[kParts], past[kParts];
+        alignas(16) u16 at[8 + 16];
+        at[7] = static_cast<u16>(range);
+        u32 ends = 0;
+        for (int k = 0; k < kParts; ++k) {
+            const __m128i ones = _mm_load_si128(reinterpret_cast<const __m128i*>(kOnes.v + 8 * k));
+            c[k] = _mm_loadu_si128(reinterpret_cast<const __m128i*>(cdf + 8 * k));
+            inverse[k] = _mm_sub_epi16(_mm_set1_epi16(-32768), c[k]);
+            const __m128i cut = _mm_and_si128(_mm_add_epi16(_mm_mulhi_epu16(_mm_slli_epi16(_mm_srli_epi16(inverse[k], 6), 7), r), _mm_load_si128(reinterpret_cast<const __m128i*>(kAdd.v + 8 * k))), ones);
+            past[k] = _mm_cmpeq_epi16(_mm_subs_epu16(cut, value), _mm_setzero_si128());
+            _mm_store_si128(reinterpret_cast<__m128i*>(at + 8 + 8 * k), cut);
+            ends |= static_cast<u32>(_mm_movemask_epi8(past[k])) << (16 * k);
+        }
+        const int s = std::countr_zero(ends) >> 1;
+        const u32 low = at[8 + s];
+        window -= u64{low} << 48;
+        Turn(at[7 + s] - low);
+        if (adapt) {
+            const u32 count = cdf[n];
+            const __m128i rate = _mm_cvtsi32_si128(static_cast<int>((n > 3 ? 5 : 4) + (count > 15) + (count > 31)));
+            for (int k = 0; k < kParts; ++k) {
+                const __m128i ones = _mm_load_si128(reinterpret_cast<const __m128i*>(kOnes.v + 8 * k));
+                const __m128i down = _mm_andnot_si128(past[k], _mm_srl_epi16(c[k], rate)), up = _mm_and_si128(past[k], _mm_srl_epi16(inverse[k], rate));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(cdf + 8 * k), _mm_add_epi16(c[k], _mm_and_si128(_mm_sub_epi16(up, down), ones)));
+            }
+            cdf[n] = static_cast<u16>(count + (count < 32));
+        }
+        return s;
+    }
+#endif
+    template <size_t k> [[gnu::always_inline]] int S(u16 (&cdf)[k]) {
+        if constexpr (k == 5) return Get4(cdf);
+        else if constexpr (k == 3) return Get2(cdf);
+#ifdef NEXUS_AV1_SSE2
+        else if constexpr (k > 5 && k <= 17) return GetMany<static_cast<int>(k) - 1>(cdf);
+#endif
+        else return Get(cdf, static_cast<int>(k) - 1);
+    }
+    int Bool() { return static_cast<int>(Even()); }
+    // As likely one as the other, without a branch that nobody could foretell.
+    [[gnu::always_inline]] u32 Even() {
         if (have < 16) Fill();
         const u32 value = static_cast<u32>(window >> 48), cur = ((range >> 8) << 7) + 4;
-        if (value < cur) { Turn(cur); return 1; }
-        window -= u64{cur} << 48;
-        Turn(range - cur);
-        return 0;
+        const u32 one = value < cur, zero = one - 1; // (zero: all bits when it is not one)
+        window -= u64{cur & zero} << 48;
+        Turn(cur + ((range - 2 * cur) & zero));
+        return one;
     }
     int L(int n) { int v = 0; while (n--) v = v << 1 | Bool(); return v; }
     int Ns(int n) { const int w = FloorLog2(static_cast<u32>(n)) + 1, m = (1 << w) - n, v = L(w - 1); return v < m ? v : (v << 1) - m + L(1); }
@@ -550,8 +625,22 @@ struct Scans {
 // All that reading a coefficient's level asks of its place, in the order of the scan: a word each. The place (10 bits), where its level is
 // kept among the others (11; a row has four more than the transform), the context's part that the place gives (6), and that of the
 // further levels in sevens (2). And for each number of coefficients the last row and column that is reached.
+// n bytes, a power of two up to 16 (more: any number); and rows of them.
+[[gnu::always_inline]] inline void Same(u8* p, int v, int n) {
+    const u64 all = 0x0101010101010101ull * static_cast<u8>(v);
+    switch (n) {
+    case 1: *p = static_cast<u8>(v); break;
+    case 2: std::memcpy(p, &all, 2); break;
+    case 4: std::memcpy(p, &all, 4); break;
+    case 8: std::memcpy(p, &all, 8); break;
+    case 16: std::memcpy(p, &all, 8); std::memcpy(p + 8, &all, 8); break;
+    default: std::memset(p, v, static_cast<size_t>(n));
+    }
+}
+[[gnu::always_inline]] inline void Same(u8* p, ptrdiff_t stride, int v, int n, int rows) { for (int i = 0; i < rows; ++i) Same(p + i * stride, v, n); }
+
 struct Places {
-    struct One { std::vector<u32> at; std::vector<u8> rows, columns; };
+    struct One { std::vector<u32> at; std::vector<u8> rows, columns; std::vector<u16> reach; }; // (reach: the furthest place of the levels up to here)
     One of[19][3]; // by transform and class: 0 both ways, 1 rows, 2 columns
     Places() {
         const Scans& scans = Scans::Of();
@@ -560,13 +649,14 @@ struct Places {
                 const std::vector<u16>& scan = scans.own[tx][cls == 2 ? 1 : cls == 1 ? 2 : 0];
                 const int bwl = Tx_Width_Log2[Adjusted_Tx_Size[tx]], width = 1 << bwl;
                 One& o = of[tx][cls];
-                int rows = 0, columns = 0;
+                int rows = 0, columns = 0, reach = 0;
                 for (const u16 pos : scan) {
                     const int row = pos >> bwl, col = pos & (width - 1);
                     const u32 off = static_cast<u32>(cls == 0 ? Coeff_Base_Ctx_Offset[tx][std::min(row, 4)][std::min(col, 4)] : 26 + 5 * std::min(cls == 1 ? col : row, 2));
                     const u32 more = !pos ? 0 : (cls == 0 ? row < 2 && col < 2 : cls == 1 ? !col : !row) ? 1 : 2;
                     o.at.push_back(pos | static_cast<u32>(row * (width + 4) + col) << 10 | off << 21 | more << 27);
                     o.rows.push_back(static_cast<u8>(rows = std::max(rows, row)));
+                    o.reach.push_back(static_cast<u16>(reach = std::max(reach, row * (width + 4) + col)));
                     o.columns.push_back(static_cast<u8>(columns = std::max(columns, col)));
                 }
             }

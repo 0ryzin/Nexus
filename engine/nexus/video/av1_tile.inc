@@ -475,8 +475,7 @@ private:
         return Tx_Height[j_.inter_tx[Place(r, c - 1)]];
     }
     void SetInterTx(int r, int c, int w, int h, int tx) {
-        const int rows = std::min(h, h_.mi_rows - r), cols = std::min(w, h_.mi_cols - c);
-        for (int y = 0; y < rows; ++y) std::memset(&j_.inter_tx[Place(r + y, c)], tx, static_cast<size_t>(cols));
+        Same(&j_.inter_tx[Place(r, c)], j_.stride4, tx, w, std::min(h, h_.mi_rows - r)); // (to the right there is room)
     }
     void ReadBlockTxSize() {
         Block& b = *b_;
@@ -1445,9 +1444,9 @@ private:
             if (!p) { luma_w_ = px + dx * 4; luma_h_ = py + dy * 4; }
         }
         if (!b_->skip) Add(p, px, py, tx);
-        const int gw = (h_.mi_cols + sx) >> sx, gh = (h_.mi_rows + sy) >> sy, cols = std::min(dx, gw - (px >> 2)), rows = std::min(dy, gh - (py >> 2));
-        for (int i = 0; i < rows; ++i) std::memset(&j_.tx[p][static_cast<size_t>(py / 4 + i) * static_cast<size_t>(j_.stride4) + static_cast<size_t>(px / 4)], tx, static_cast<size_t>(cols));
-        for (int i = 0; i < dy; ++i) std::memset(&decoded_[p][br + i + 1][bc + 1], 1, static_cast<size_t>(dx));
+        const int gh = (h_.mi_rows + sy) >> sy, rows = std::min(dy, gh - (py >> 2)); // (to the right there is room: rows are padded to 32)
+        Same(&j_.tx[p][static_cast<size_t>(py / 4) * static_cast<size_t>(j_.stride4) + static_cast<size_t>(px / 4)], j_.stride4, tx, dx, rows);
+        Same(reinterpret_cast<u8*>(&decoded_[p][br + 1][bc + 1]), sizeof decoded_[p][0], 1, dx, dy);
     }
     int TxSet(int tx) const {
         const int sqr = Tx_Size_Sqr[tx], up = Tx_Size_Sqr_Up[tx];
@@ -1456,8 +1455,7 @@ private:
         return up == TX_32X32 ? 0 : h_.reduced_tx || sqr == TX_16X16 ? 2 : 1;
     }
     void SetTxType(int x4, int y4, int tx, int type) {
-        const int cols = std::min(Tx_Width[tx] >> 2, h_.mi_cols - x4), rows = std::min(Tx_Height[tx] >> 2, h_.mi_rows - y4);
-        for (int i = 0; i < rows; ++i) std::memset(&j_.tx_types[Place(y4 + i, x4)], type, static_cast<size_t>(cols));
+        Same(&j_.tx_types[Place(y4, x4)], j_.stride4, type, Tx_Width[tx] >> 2, std::min(Tx_Height[tx] >> 2, h_.mi_rows - y4));
     }
     int ReadTxType(int tx) {
         const int set = TxSet(tx), sqr = Tx_Size_Sqr[tx];
@@ -1504,8 +1502,7 @@ private:
         }
         if (sym_.S(cdf_.txb_skip[size_ctx][ctx])) {
             if (!p) SetTxType(x4, y4, tx, DCT_DCT);
-            std::memset(al, 0, static_cast<size_t>(w4)); std::memset(ad, 0, static_cast<size_t>(w4));
-            std::memset(ll, 0, static_cast<size_t>(h4)); std::memset(ld, 0, static_cast<size_t>(h4));
+            Same(al, 0, w4); Same(ad, 0, w4); Same(ll, 0, h4); Same(ld, 0, h4);
             *tape_->Room(1) = 0;
             ++tape_->used;
             return;
@@ -1536,10 +1533,12 @@ private:
         // so that one sum of three neighbours serves both contexts.
         const int ls = width + 4;
         u8* const lv = levels_;
-        std::memset(lv, 0, static_cast<size_t>(ls) * static_cast<size_t>(height + 4));
         const Places::One& places = Places::Of().of[tx][cls];
+        std::memset(lv, 0, static_cast<size_t>(places.reach[static_cast<size_t>(eob - 1)]) + static_cast<size_t>((cls == 2 ? 4 : 2) * ls) + 5); // (as far as neighbours are looked at)
         const u32* const at = places.at.data();
         const int last_row = places.rows[static_cast<size_t>(eob - 1)], last_col = places.columns[static_cast<size_t>(eob - 1)];
+        u32* const found = nonzero_; // those that are not 0, the last one first: what `at` says, and the level above it
+        u32 many = 0;
         Symbols sym = sym_; // (in registers: what is written below could be its members, for all the compiler knows)
         {
             auto* const base = cdf_.base[size_ctx][uv];
@@ -1555,6 +1554,7 @@ private:
                 int level = sym.S(cdf_.base_eob[size_ctx][uv][k]) + 1;
                 if (level > 2) level = more(level, 0, at[c]); // (nothing is around the last one)
                 lv[at[c] >> 10 & 2047] = kKept[level];
+                found[many++] = (at[c] & 1023) | static_cast<u32>(level) << 10 | static_cast<u32>(!c) << 31;
             }
             const auto rest = [&]<int kind>(std::integral_constant<int, kind>) {
                 for (int c = eob - 2; c >= 0; --c) {
@@ -1570,6 +1570,8 @@ private:
                     int level = sym.Get4(base[k]);
                     if (level > 2) level = more(level, near & 63, place);
                     *l = kKept[level];
+                    found[many] = (place & 1023) | static_cast<u32>(level) << 10 | static_cast<u32>(!c) << 31;
+                    many += level != 0;
                 }
             };
             if (cls == 0) rest(std::integral_constant<int, 0>{}); else if (cls == 1) rest(std::integral_constant<int, 1>{}); else rest(std::integral_constant<int, 2>{});
@@ -1582,12 +1584,12 @@ private:
         const int top = 1 << (7 + s_.bit_depth);
         u32* const word = tape_->Room(static_cast<size_t>(eob) + 1);
         u32* next = word + 1;
-        for (int c = 0; c < eob; ++c) {
-            const int pos = static_cast<int>(at[c] & 1023);
-            u32 level = lv[at[c] >> 10 & 2047] & 63u;
-            if (!level) continue;
+        while (many) {
+            const u32 one_of = found[--many];
+            const int pos = static_cast<int>(one_of & 1023);
+            u32 level = one_of >> 10 & 63u;
             int sign;
-            if (!c) {
+            if (one_of >> 31) {
                 int s = 0;
                 for (int i = 0; i < an; ++i) s += ad[i] == 1 ? -1 : ad[i] == 2;
                 for (int i = 0; i < ln; ++i) s += ld[i] == 1 ? -1 : ld[i] == 2;
@@ -1606,11 +1608,10 @@ private:
             u32 k = q[pos != 0];
             if (matrix) k = (k * matrix[pos] + 16) >> 5;
             const int v = static_cast<int>((u64{level} * k & 0xFFFFFF) >> denom);
-            *next++ = static_cast<u32>(sign ? -std::min(v, top) : std::min(v, top - 1)) << 10 | static_cast<u32>(pos);
+            *next++ = static_cast<u32>((std::min(v, top - 1 + sign) ^ -sign) + sign) << 10 | static_cast<u32>(pos);
         }
         sym_ = sym;
-        std::memset(al, cul, static_cast<size_t>(w4)); std::memset(ad, dc_cat, static_cast<size_t>(w4));
-        std::memset(ll, cul, static_cast<size_t>(h4)); std::memset(ld, dc_cat, static_cast<size_t>(h4));
+        Same(al, cul, w4); Same(ad, dc_cat, w4); Same(ll, cul, h4); Same(ld, dc_cat, h4);
         *word = static_cast<u32>(next - word - 1) | static_cast<u32>(type) << 11 | static_cast<u32>(last_row + 1) << 15 | static_cast<u32>(last_col + 1) << 21 | (eob == 1 && type == DCT_DCT ? kDcOnly : 0);
         tape_->used += static_cast<size_t>(next - word);
     }
@@ -1666,6 +1667,7 @@ private:
     Tape* tape_ = nullptr;
     bool reading_ = true; // or putting together
     u8 levels_[36 * 36 + 64];
+    u32 nonzero_[1024];
     alignas(16) i32 coef_[32 * 32] = {};
     alignas(16) i16 pred_[3][kPredStride * 128];
     i16 scaled_[128 * (2 * 128 + 16)];

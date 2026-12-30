@@ -132,15 +132,43 @@ template <class P> void Predict(const void* sv, ptrdiff_t stride, int w, int h, 
         return;
     }
     if (!fy) { // the second pass is a multiplication by 128
-        i16 mid[128];
         const int r = round1 - 7;
-        for (int y = 0; y < h; ++y, s += stride, out += kPredStride) {
-            Filter(s, stride, 1, fx, round0, w, 1, mid, 128);
-            if (!r) std::memcpy(out, mid, static_cast<size_t>(w) * 2);
-            else for (int x = 0; x < w; ++x) out[x] = static_cast<i16>((mid[x] + (1 << r >> 1)) >> r);
+        Filter(s, stride, 1, fx, round0, w, h, out, kPredStride);
+        if (r) for (int y = 0; y < h; ++y, out += kPredStride) for (int x = 0; x < w; ++x) out[x] = static_cast<i16>((out[x] + (1 << r >> 1)) >> r);
+        return;
+    }
+#if defined(__AVX2__)
+    if constexpr (sizeof(P) == 1) if (!fx && round0 == 3 && !((fy[0] | fy[1] | fy[2] | fy[3] | fy[4] | fy[5] | fy[6] | fy[7]) & 1)) {
+        // By columns alone: rows in pairs, with half of each factor (as in Filter), and one rounding (the first pass is exact).
+        const auto pair = [&](int t) { return _mm256_set1_epi16(static_cast<i16>(static_cast<u8>(fy[t] / 2) | static_cast<u8>(fy[t + 1] / 2) << 8)); };
+        const __m256i q[4] = {pair(0), pair(2), pair(4), pair(6)}, a = _mm256_set1_epi16(static_cast<i16>(1 << (round1 - 5) >> 1));
+        const __m128i to = _mm_cvtsi32_si128(round1 - 5);
+        for (int x = 0; x < w; x += 16) {
+            const bool whole = w - x >= 16;
+            const P* i = s + x - 3 * stride;
+            const auto row = [&](const P* v) AV1_LAMBDA { return _mm256_castsi128_si256(whole ? _mm_loadu_si128(reinterpret_cast<const __m128i*>(v)) : _mm_loadl_epi64(reinterpret_cast<const __m128i*>(v))); };
+            const auto mixed = [](__m256i u, __m256i v) AV1_LAMBDA { // two rows' samples side by side, eight in each half
+                const __m128i m = _mm256_castsi256_si128(u), n = _mm256_castsi256_si128(v);
+                return _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_unpacklo_epi8(m, n)), _mm_unpackhi_epi8(m, n), 1);
+            };
+            __m256i last = row(i + 6 * stride), pairs[7], before = row(i);
+            for (int k = 0; k < 6; ++k) { const __m256i next = row(i + (k + 1) * stride); pairs[k] = mixed(before, next); before = next; }
+            i16* o = out + x;
+            for (int y = 0; y < h; ++y, i += stride, o += kPredStride) {
+                const __m256i next = row(i + 7 * stride);
+                pairs[6] = mixed(last, next);
+                last = next;
+                const __m256i outer = _mm256_add_epi16(_mm256_maddubs_epi16(pairs[0], q[0]), _mm256_maddubs_epi16(pairs[6], q[3]));
+                const __m256i inner = _mm256_add_epi16(_mm256_maddubs_epi16(pairs[2], q[1]), _mm256_maddubs_epi16(pairs[4], q[2]));
+                const __m256i v = _mm256_sra_epi16(_mm256_add_epi16(_mm256_add_epi16(outer, inner), a), to);
+                if (whole) _mm256_storeu_si256(reinterpret_cast<__m256i*>(o), v);
+                else _mm_storeu_si128(reinterpret_cast<__m128i*>(o), _mm256_castsi256_si128(v));
+                for (int k = 0; k < 6; ++k) pairs[k] = pairs[k + 1];
+            }
         }
         return;
     }
+#endif
     alignas(16) i16 mid[(128 + 8) * 128];
     if (fx) { const int out6 = !fy[0] && !fy[7]; Filter(s - (3 - out6) * stride, stride, 1, fx, round0, w, h + 7 - 2 * out6, mid + out6 * 128, 128); } // (the outer rows are read, and count for nothing, where they are not there)
     else for (int y = 0; y < h + 7; ++y) for (int x = 0; x < w; ++x) mid[y * 128 + x] = static_cast<i16>(s[(y - 3) * stride + x] << (7 - round0));
@@ -167,6 +195,18 @@ template <class P> void PredictPut(const void* sv, ptrdiff_t stride, int w, int 
 template <class P> void Average(const i16* __restrict a, const i16* __restrict b, int w, int h, int wa, int wb, int shift, void* dv, ptrdiff_t dstride, int max) {
     P* __restrict d = static_cast<P*>(dv);
     const int add = 1 << shift >> 1;
+#if defined(__AVX2__)
+    if constexpr (sizeof(P) == 1) if (w >= 8 && wa == wb && !(wa & (wa - 1))) { // as much of each (8 bits: their sum has room in 16)
+        const __m256i half = _mm256_set1_epi16(static_cast<i16>(1 << (15 - shift + __builtin_ctz(static_cast<unsigned>(wa)))));
+        const auto sum = [&](int x) AV1_LAMBDA { return _mm256_mulhrs_epi16(_mm256_add_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + x)), _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + x))), half); };
+        for (int y = 0; y < h; ++y, a += kPredStride, b += kPredStride, d += dstride) {
+            if (w >= 32) for (int x = 0; x < w; x += 32) _mm256_storeu_si256(reinterpret_cast<__m256i*>(d + x), _mm256_permute4x64_epi64(_mm256_packus_epi16(sum(x), sum(x + 16)), 0xD8));
+            else if (w == 16) { const __m256i v = sum(0); _mm_storeu_si128(reinterpret_cast<__m128i*>(d), _mm_packus_epi16(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1))); }
+            else { const __m128i v = _mm_mulhrs_epi16(_mm_add_epi16(Load8(a), Load8(b)), _mm256_castsi256_si128(half)); _mm_storel_epi64(reinterpret_cast<__m128i*>(d), _mm_packus_epi16(v, v)); }
+        }
+        return;
+    }
+#endif
     for (int y = 0; y < h; ++y, a += kPredStride, b += kPredStride, d += dstride) {
 #if defined(__SSE2__)
         if (w >= 8) {
@@ -218,6 +258,17 @@ constexpr int Cos(int a) {
 }
 constexpr int Sin(int a) { return Cos(a - 64); }
 constexpr int Brev(int n, int x) { int t = 0; for (int i = 0; i < n; ++i) t |= (x >> i & 1) << (n - 1 - i); return t; }
+// What a transform with nothing but its first coefficient adds everywhere (cb: how many bits its columns take).
+AV1_IN i32 DcOnly(i32* c, int lw, int lh, int row_shift, int cb) {
+    i32 v = c[0];
+    c[0] = 0;
+    if (lw - lh == 1 || lh - lw == 1) v = (v * 2896 + 2048) >> 12;
+    v = (v * 2896 + 2048) >> 12;
+    v = (v + (1 << row_shift >> 1)) >> row_shift;
+    const i32 top = (1 << (cb - 1)) - 1;
+    v = v > top ? top : v < -top - 1 ? -top - 1 : v;
+    return (((v * 2896 + 2048) >> 12) + 8) >> 4;
+}
 #define AV1_LANES 4
 namespace by4 {
 #include "video/av1_transform.inc"
@@ -229,7 +280,42 @@ namespace by8 {
 #include "video/av1_transform.inc"
 }
 #undef AV1_LANES
+#define AV1_LANES 4
+namespace words4 {
+#include "video/av1_transform16.inc"
+}
+#undef AV1_LANES
+#define AV1_LANES 8
+namespace words8 {
+#include "video/av1_transform16.inc"
+}
+#undef AV1_LANES
+#define AV1_LANES 16
+namespace words16 {
+#include "video/av1_transform16.inc"
+}
+#undef AV1_LANES
 template <class P> void Transform(i32* c, int lw, int lh, int ck, int rk, int row_shift, int rows, int columns, bool dc_only, void* d, ptrdiff_t ds, int bits) {
+    if constexpr (sizeof(P) == 1) if (dc_only) { // one number for all of it
+        const i32 v = DcOnly(c, lw, lh, row_shift, 16);
+        const int w = 1 << lw, h = 1 << lh;
+        const __m256i more = _mm256_set1_epi8(static_cast<char>(std::clamp(v, 0, 255))), less = _mm256_set1_epi8(static_cast<char>(std::clamp(-v, 0, 255)));
+        u8* o = static_cast<u8*>(d);
+        const __m128i more1 = _mm256_castsi256_si128(more), less1 = _mm256_castsi256_si128(less);
+        const auto one = [&](__m128i q) AV1_LAMBDA { return _mm_subs_epu8(_mm_adds_epu8(q, more1), less1); };
+        if (w >= 32) for (int y = 0; y < h; ++y, o += ds) for (int x = 0; x < w; x += 32) {
+            __m256i* const q = reinterpret_cast<__m256i*>(o + x);
+            _mm256_storeu_si256(q, _mm256_subs_epu8(_mm256_adds_epu8(_mm256_loadu_si256(q), more), less));
+        } else if (w == 16) for (int y = 0; y < h; ++y, o += ds) _mm_storeu_si128(reinterpret_cast<__m128i*>(o), one(_mm_loadu_si128(reinterpret_cast<const __m128i*>(o))));
+        else if (w == 8) for (int y = 0; y < h; ++y, o += ds) _mm_storel_epi64(reinterpret_cast<__m128i*>(o), one(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(o))));
+        else for (int y = 0; y < h; ++y, o += ds) { int q; std::memcpy(&q, o, 4); q = _mm_cvtsi128_si32(one(_mm_cvtsi32_si128(q))); std::memcpy(o, &q, 4); }
+        return;
+    }
+    if constexpr (sizeof(P) == 1) if (!dc_only) {
+        const int least = std::min(lw, lh);
+        (least >= 4 ? words16::Transform : least == 3 ? words8::Transform : words4::Transform)(c, lw, lh, ck, rk, row_shift, rows, columns, static_cast<u8*>(d), ds);
+        return;
+    }
     (lw >= 3 && lh >= 3 ? by8::Transform<P> : by4::Transform<P>)(c, lw, lh, ck, rk, row_shift, rows, columns, dc_only, d, ds, bits);
 }
 #else
@@ -567,6 +653,98 @@ template <class P> void Cdef(const u16* s, ptrdiff_t ss, void* dv, ptrdiff_t ds,
     run(s, ss, d, ds, h, pri, sec, ps, xs, t0, t1, po, so);
 }
 
+// Blocks of bytes with nothing missing around them (see Dsp::cdef_inside), in bytes throughout: four rows of eight, or four of four of two
+// planes. What the taps add and what they take away is summed apart; neither gets past 228 (12 * 15 + 12 * 4), and rounding is the same for both.
+#if defined(__AVX2__)
+template <bool Two> AV1_IN __m256i CdefBytes(const u8* a, const u8* b, ptrdiff_t st) {
+    if constexpr (Two) {
+        const auto four = [st](const u8* q) AV1_LAMBDA {
+            const auto at = [](const u8* w) AV1_LAMBDA { int v; std::memcpy(&v, w, 4); return v; };
+            return _mm_unpacklo_epi64(_mm_insert_epi32(_mm_cvtsi32_si128(at(q)), at(q + st), 1), _mm_insert_epi32(_mm_cvtsi32_si128(at(q + 2 * st)), at(q + 3 * st), 1));
+        };
+        return _mm256_inserti128_si256(_mm256_castsi128_si256(four(a)), four(b), 1);
+    } else {
+        const auto two = [st](const u8* q) AV1_LAMBDA { return _mm_castpd_si128(_mm_loadh_pd(_mm_load_sd(reinterpret_cast<const double*>(q)), reinterpret_cast<const double*>(q + st))); };
+        return _mm256_inserti128_si256(_mm256_castsi128_si256(two(a)), two(a + 2 * st), 1);
+    }
+}
+template <bool Two, bool Pri, bool Sec> AV1_IN void CdefInsideOne(const u8* a, const u8* b, ptrdiff_t ss, u8* d, u8* e, ptrdiff_t ds, const ptrdiff_t* po, const ptrdiff_t* so, int pri, int sec, int ps, int xs) {
+    const __m256i vp = _mm256_set1_epi8(static_cast<char>(pri)), vs = _mm256_set1_epi8(static_cast<char>(sec));
+    const __m256i mp = _mm256_set1_epi8(static_cast<char>(0xFF >> ps)), ms = _mm256_set1_epi8(static_cast<char>(0xFF >> xs)), eight = _mm256_set1_epi8(8), low = _mm256_set1_epi8(15);
+    const __m128i np = _mm_cvtsi32_si128(ps), ns = _mm_cvtsi32_si128(xs);
+    for (int y = 0; y < (Two ? 4 : 8); y += 4, a += 4 * ss, d += 4 * ds) {
+        const __m256i x = CdefBytes<Two>(a, b, ss);
+        __m256i hi = x, lo = x;
+        struct Sum { __m256i up = _mm256_setzero_si256(), down = _mm256_setzero_si256(); };
+        const auto one = [&](Sum& to, ptrdiff_t at, __m256i strength, __m128i shift, __m256i mask) AV1_LAMBDA {
+            const __m256i p = CdefBytes<Two>(a + at, b + at, ss), up = _mm256_subs_epu8(p, x), down = _mm256_subs_epu8(x, p), far = _mm256_or_si256(up, down);
+            if constexpr (Pri && Sec) { hi = _mm256_max_epu8(hi, p); lo = _mm256_min_epu8(lo, p); }
+            const __m256i v = _mm256_subs_epu8(strength, _mm256_and_si256(_mm256_srl_epi16(far, shift), mask)); // (no more than how far it is)
+            to.up = _mm256_add_epi8(to.up, _mm256_min_epu8(v, up));
+            to.down = _mm256_add_epi8(to.down, _mm256_min_epu8(v, down));
+        };
+        Sum all;
+        if constexpr (Pri) {
+            Sum near, far;
+            one(near, po[0], vp, np, mp); one(near, -po[0], vp, np, mp);
+            one(far, po[1], vp, np, mp); one(far, -po[1], vp, np, mp);
+            const auto weigh = [&](__m256i n, __m256i f) AV1_LAMBDA { // 4 and 2, or 3 and 3
+                if (pri & 1) { const __m256i t = _mm256_add_epi8(n, f); return _mm256_add_epi8(t, _mm256_add_epi8(t, t)); }
+                const __m256i t = _mm256_add_epi8(_mm256_add_epi8(n, n), f);
+                return _mm256_add_epi8(t, t);
+            };
+            all = {weigh(near.up, far.up), weigh(near.down, far.down)};
+        }
+        if constexpr (Sec) {
+            Sum near;
+            one(near, so[0], vs, ns, ms); one(near, -so[0], vs, ns, ms); one(near, so[1], vs, ns, ms); one(near, -so[1], vs, ns, ms);
+            all.up = _mm256_add_epi8(all.up, _mm256_add_epi8(near.up, near.up));
+            all.down = _mm256_add_epi8(all.down, _mm256_add_epi8(near.down, near.down));
+            one(all, so[2], vs, ns, ms); one(all, -so[2], vs, ns, ms); one(all, so[3], vs, ns, ms); one(all, -so[3], vs, ns, ms);
+        }
+        const auto round = [&](__m256i v) AV1_LAMBDA { return _mm256_and_si256(_mm256_srli_epi16(_mm256_add_epi8(v, eight), 4), low); };
+        __m256i r = _mm256_subs_epu8(_mm256_adds_epu8(x, round(_mm256_subs_epu8(all.up, all.down))), round(_mm256_subs_epu8(all.down, all.up)));
+        if constexpr (Pri && Sec) r = _mm256_max_epu8(lo, _mm256_min_epu8(hi, r));
+        const __m128i first = _mm256_castsi256_si128(r), second = _mm256_extracti128_si256(r, 1);
+        if constexpr (Two) {
+            alignas(16) u8 t[32];
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(t), r);
+            for (int k = 0; k < 4; ++k) { std::memcpy(d + k * ds, t + 4 * k, 4); std::memcpy(e + k * ds, t + 16 + 4 * k, 4); }
+        } else {
+            const auto put = [](u8* to, __m128i v) AV1_LAMBDA { _mm_storel_epi64(reinterpret_cast<__m128i*>(to), v); };
+            const auto put_high = [](u8* to, __m128i v) AV1_LAMBDA { _mm_storeh_pd(reinterpret_cast<double*>(to), _mm_castsi128_pd(v)); };
+            put(d, first); put_high(d + ds, first); put(d + 2 * ds, second); put_high(d + 3 * ds, second);
+        }
+    }
+}
+template <bool Two> void CdefInsideOf(const u8* s, const u8* s2, ptrdiff_t ss, u8* d, u8* d2, ptrdiff_t ds, const CdefPlace* at, int n, int sec, int damping) {
+    ptrdiff_t off[12][2]; // by direction, with two more on each side
+    for (int q = 0; q < 12; ++q) for (int k = 0; k < 2; ++k) off[q][k] = Cdef_Directions[(q - 2) & 7][k][0] * ss + Cdef_Directions[(q - 2) & 7][k][1];
+    const auto log2 = [](int v) { return 31 - __builtin_clz(static_cast<unsigned>(v)); };
+    const int xs = sec ? std::max(0, damping - log2(sec)) : 0;
+    for (int i = 0; i < n; ++i) {
+        const CdefPlace& c = at[i];
+        const int pri = c.pri, ps = pri ? std::max(0, damping - log2(pri)) : 0;
+        const ptrdiff_t from = c.y * ss + c.x, to = c.y * ds + c.x, *const po = off[c.dir + 2];
+        const ptrdiff_t so[4] = {off[c.dir + 4][0], off[c.dir][0], off[c.dir + 4][1], off[c.dir][1]};
+        const u8* const b = Two ? s2 + from : nullptr;
+        u8* const e = Two ? d2 + to : nullptr;
+        if (pri && sec) CdefInsideOne<Two, true, true>(s + from, b, ss, d + to, e, ds, po, so, pri, sec, ps, xs);
+        else if (pri) CdefInsideOne<Two, true, false>(s + from, b, ss, d + to, e, ds, po, so, pri, sec, ps, xs);
+        else if (sec) CdefInsideOne<Two, false, true>(s + from, b, ss, d + to, e, ds, po, so, pri, sec, ps, xs);
+    }
+}
+void CdefInside(const void* s, const void* s2, ptrdiff_t ss, void* d, void* d2, ptrdiff_t ds, const CdefPlace* at, int n, int sec, int damping) {
+    const auto in = [](const void* p) { return static_cast<const u8*>(p); };
+    const auto out = [](void* p) { return static_cast<u8*>(p); };
+    if (s2) CdefInsideOf<true>(in(s), in(s2), ss, out(d), out(d2), ds, at, n, sec, damping);
+    else CdefInsideOf<false>(in(s), nullptr, ss, out(d), nullptr, ds, at, n, sec, damping);
+}
+constexpr auto kCdefInside = CdefInside;
+#else
+constexpr void (*kCdefInside)(const void*, const void*, ptrdiff_t, void*, void*, ptrdiff_t, const CdefPlace*, int, int, int) = nullptr;
+#endif
+
 // ---- restoration ----
 template <class P> void Wiener(const u16* s, ptrdiff_t ss, P* d, ptrdiff_t ds, int w, int h, const Lr& u, int bits) {
     i16 f[2][8] = {};
@@ -668,7 +846,9 @@ template <class P> void Restore(const u16* s, ptrdiff_t ss, void* d, ptrdiff_t d
     else Guided<P>(s, ss, static_cast<P*>(d), ds, w, h, u, bits);
 }
 
+template <class P> void Words(const void* s, u16* __restrict d, int n) { const P* __restrict const p = static_cast<const P*>(s); for (int i = 0; i < n; ++i) d[i] = p[i]; }
+
 template <class P> constexpr Dsp Table() {
-    return {Predict<P>, PredictPut<P>, Put<P>, Average<P>, Masked<P>, Blend<P>, BlendRows<P>, BlendColumns<P>, Transform<P>, Hadamard<P>, Deblock<P>, Direction<P>, Cdef<P>, Restore<P>};
+    return {Predict<P>, PredictPut<P>, Put<P>, Average<P>, Masked<P>, Blend<P>, BlendRows<P>, BlendColumns<P>, Transform<P>, Hadamard<P>, Deblock<P>, Direction<P>, Cdef<P>, sizeof(P) == 1 ? kCdefInside : nullptr, Words<P>, Restore<P>};
 }
 constexpr Dsp kTables[2] = {Table<u8>(), Table<u16>()};
