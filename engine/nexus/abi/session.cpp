@@ -934,7 +934,8 @@ void Session::Run() {
                 "\nthe graphics card's time, by the program at work:" + device->BusyMostFor() +
                 "\nimages in the card's memory: used " + std::to_string(renderer->surface_cache().mirrored) + ", filled " + std::to_string(renderer->surface_cache().mirror_uploads) + ", sent to the processor ahead " + std::to_string(renderer->surface_cache().sent_ahead) + "; guest memory for programs: " +
                 std::to_string(renderer->guest_view().late()) + " parts asked for late" + (renderer->guest_view().all_for() ? ", all of it asked for because of a program that writes anywhere" : "") + ", " +
-                std::to_string(renderer->guest_view().given_back()) + " parts given back for others, at most " + std::to_string(renderer->guest_view().budget() >> 20) + " MiB"; }
+                std::to_string(renderer->guest_view().given_back()) + " parts given back for others, at most " + std::to_string(renderer->guest_view().budget() >> 20) + " MiB";
+                if (const auto* pool = renderer->texture_pool()) perf_.waits += "\ntextures by handles from memory: " + std::to_string(pool->size()) + " there, " + std::to_string(pool->asked) + " asked for by programs, looked through " + std::to_string(pool->renewed) + " times, no room " + std::to_string(pool->full) + " times"; }
             c.gpu_busy_ns = device->busy_ns();
             c.batches = device->batches();
             c.draws = perf_draws_;

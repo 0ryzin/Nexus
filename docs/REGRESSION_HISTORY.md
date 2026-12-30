@@ -1259,6 +1259,17 @@ guard is now 20 thousand million with a host thread per core; the test's time li
    Still waited for: programs that use guest memory in place, reports of counters, pictures the guest reads. `NEXUS_VK_OVERLAP=0` is the old way.
 3. **Tested:** all renderer, residency and presentation tests; the same pictures and checksums from `gpu_bench` both ways; software Vulkan only.
 
+- **What test build 30 showed** (30 Dec 2026, 02:49), and what was changed for test build 31. None of it has been tried with the games since.
+  *Ocarina of Time:* the menu at 39 to 48, at times 4 to 12; **loading a save froze the whole PC.** **Cause:** one program writes through a pointer whose origin NEXUS does not know; for it all of the game's memory (6.8 GB) was imported for the
+  graphics card within about 10 s, and imported memory cannot be paged out: Windows had nothing left. **Fix:** `gpu/vk/global_memory.*` has a budget (a fifth of the computer's memory, 1 to 6 GiB, less when little is free), gives back what was used
+  longest ago and never goes over one and a half times the budget; `MemoryGuard` (`abi/session.*`) ends the game with a message when the computer has had no memory left for 5 s.
+  **The world:** (1) mesh programs were looked for in the wrong slot (2; it is 3), so "a mesh program without outputs"; F2IP to 8 bits. (2) Materials whose texture handles come from a table in memory were left out: a pool of textures now
+  (`gpu/vk/texture_pool.*`; `test_vk_ampere` 2a). Still left out: matrix instructions, some draws to unmapped targets. (3) Films: pictures were written into the game's images under the kernel's lock; a thread of their own does it now, and frames overlap.
+  *Final Fantasy Resonance:* **Found:** (1) its save was copied at each of 31 mounts, 5.6 s: copied at the first change only (`HostFileSystem::Own`; `test_save_commit`). (2) Requests to the graphics driver waited up to 1.7 s for the graphics
+  thread **under the kernel's lock**, so all cores stood still: outside of it now (`Kernel::Outside`). (3) The description of "a picture that turned black", a diagnosis added in build 28, ran at each battle's fade: only with the switch in Settings now.
+  (4) Targets and buffers in several pieces of memory went back through the processor: on the card now. **Not solved:** new pipelines at battle entry (42, 1.5 s) and teleports (3, 2.2 s), the time for each draw, gaps of the start.
+  *The shader numbers on the loading screen* (232 of 3,485; "nothing" and then 59 and 400): NEXUS's own engine saved its programs, but the screen told the production engine's cache beside them, and each test build has another shader
+  compiler, for which saved programs are made again once. The screen tells the own cache now, and says when it is being updated. Records of 877 of 1,298 pipelines belonged to programs that are not there: not counted as ready.
 - **What test build 29 showed** (29 Dec 2026, 23:17), and what was changed for test build 30. None of it has been tried with the games since.
   *Ocarina of Time:* the menu 33 to 60 pictures a second, its film stops now and then; the world's first picture after 2 to 3 minutes, 18 more, then a data abort at 182.8 s (pc 0x807cce4c, an atomic addition at an odd address in the heap).
   **Found in the trail:** from 154.0 s on MapPhysicalMemory was refused 44 times (33 ranges, 39 MiB, 0x10801): the 512 MiB more of build 29 were used up as well. After that a target and a copy were in unmapped GPU memory. **Likely cause of the

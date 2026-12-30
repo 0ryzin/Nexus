@@ -725,6 +725,17 @@ which tables of memory 7.9 s and pipelines 6.6 s; RAM at most 7.9 GB.
 
 Changed for test build 30, measured in the sandbox only: 98,600 instructions a draw with 16 textures on the graphics thread before the last changes (`gpu_bench`, frames 4 to 9). What the changes are worth in a game is not known yet.
 
+### Changed for test build 31 (measured in the sandbox: a software renderer; no game, no graphics card)
+
+| What | Before | After |
+|---|---|---|
+| Instructions of a draw with 16 textures on the graphics thread (`gpu_bench` under callgrind) | 88,900 | 70,000 |
+| AV1, 1080p60 at 37 Mbit/s, one picture: the first (reading) thread | 11.2 ms | 9.1 ms |
+| ... all threads together (libdav1d on the same machine: 8.1 ms) | 19.3 ms | 16.5 ms |
+
+From build 30's logs (RTX 4060), *Final Fantasy Resonance*: about 42 us for each draw on the graphics thread at 1,250 draws; 30 pictures a second need 26 or less. *Ocarina of Time*'s film: 19.7 ms a picture.
+What the changes are worth in a game is not known yet.
+
 ### Changed for test build 29 (measured in the sandbox: a software renderer; no game, no graphics card)
 
 | What | Before | After |

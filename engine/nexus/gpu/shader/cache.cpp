@@ -239,7 +239,7 @@ CompiledShader CompileGraphics(SpirvStage stage, const std::vector<u8>& guest, c
     if (!r.error.empty()) { out.error = "SPIR-V: " + r.error; return out; }
     if (std::string e = CheckSpirvStructure(r.words); !e.empty()) { out.error = "SPIR-V structure: " + e; return out; }
     out.spirv = std::move(r.words);
-    if (const char* to = std::getenv("NEXUS_SPIRV_OUT"); to && (stage == SpirvStage::Task || stage == SpirvStage::Mesh || iface.per_primitive != decltype(iface.per_primitive){})) { // for spirv-val
+    if (const char* to = std::getenv("NEXUS_SPIRV_OUT"); to && (stage == SpirvStage::Task || stage == SpirvStage::Mesh || out.uses_pool || iface.per_primitive != decltype(iface.per_primitive){})) { // for spirv-val
         static std::atomic<u32> n{0};
         std::ofstream(std::string(to) + "/mesh" + std::to_string(n++) + ".spv", std::ios::binary).write(reinterpret_cast<const char*>(out.spirv.data()), static_cast<std::streamsize>(out.spirv.size() * 4));
     }
