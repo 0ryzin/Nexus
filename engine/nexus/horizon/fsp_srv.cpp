@@ -75,11 +75,16 @@ HandlerStatus Operate(CmifContext& c) {
 // Without a buffer of the C library: what a program writes is in the file at once, for Commit and for whoever reads it.
 struct HostFile {
     explicit HostFile(std::FILE* f) : file(f) { std::setvbuf(f, nullptr, _IONBF, 0); }
-    ~HostFile() { std::fclose(file); }
+    // All of a small file, closed again: a save's tree can be replaced by a commit while a program reads it.
+    explicit HostFile(std::vector<u8> all) : file(nullptr), bytes(std::move(all)) {}
+    ~HostFile() { if (file) std::fclose(file); }
     HostFile(const HostFile&) = delete;
     HostFile& operator=(const HostFile&) = delete;
-    bool Read(u64 at, void* to, size_t n) { std::lock_guard<std::mutex> l(m); return Seek(at) && std::fread(to, 1, n, file) == n; }
-    bool Write(u64 at, const void* from, size_t n) { std::lock_guard<std::mutex> l(m); return Seek(at) && std::fwrite(from, 1, n, file) == n; }
+    bool Read(u64 at, void* to, size_t n) {
+        if (!file) { if (at > bytes.size() || n > bytes.size() - at) return false; if (n) std::memcpy(to, bytes.data() + at, n); return true; }
+        std::lock_guard<std::mutex> l(m); return Seek(at) && std::fread(to, 1, n, file) == n;
+    }
+    bool Write(u64 at, const void* from, size_t n) { if (!file) return false; std::lock_guard<std::mutex> l(m); return Seek(at) && std::fwrite(from, 1, n, file) == n; }
     bool Seek(u64 at) {
 #if defined(_WIN32)
         return !_fseeki64(file, static_cast<i64>(at), SEEK_SET);
@@ -88,13 +93,14 @@ struct HostFile {
 #endif
     }
     std::FILE* file;
+    std::vector<u8> bytes;
     std::mutex m;
 };
 
 class IFile final : public kernel::ServiceObject {
 public:
-    IFile(std::shared_ptr<HostFileSystem> fs, std::shared_ptr<void> keep, std::string path, u32 mode, std::FILE* f)
-        : fs_(std::move(fs)), keep_(std::move(keep)), path_(std::move(path)), mode_(mode), f_(std::make_shared<HostFile>(f)) { Measure(); }
+    IFile(std::shared_ptr<HostFileSystem> fs, std::shared_ptr<void> keep, std::string path, u32 mode, std::shared_ptr<HostFile> f)
+        : fs_(std::move(fs)), keep_(std::move(keep)), path_(std::move(path)), mode_(mode), f_(std::move(f)) { Measure(); }
     ~IFile() override {
         f_.reset();
         fs_->Release(path_, mode_ & 2);
@@ -283,6 +289,8 @@ public:
             }
             if (!there && IsProgram(p) && !(mode & 6)) { c.out_objects.push_back(std::make_shared<IStorageFile>(program_->program_file)); return kOk; }
             if (!there || type != 1) { c.result = R::PathNotFound; return kOk; }
+            constexpr u64 kInMemory = u64{16} << 20;
+            if (std::error_code ec; fs_->Lent() && stdfs::file_size(fs_->Host(p), ec) > kInMemory) if (Result r = fs_->Own(); !r.ok()) { c.result = r; return kOk; }
             if (Result r = fs_->Acquire(p, mode & 2); !r.ok()) { c.result = r; return kOk; }
 #if defined(_WIN32)
             std::FILE* f = _wfopen(fs_->Host(p).c_str(), (mode & 2) ? L"r+b" : L"rb");
@@ -290,7 +298,14 @@ public:
             std::FILE* f = std::fopen(fs_->Host(p).c_str(), (mode & 2) ? "r+b" : "rb");
 #endif
             if (!f) { fs_->Release(p, mode & 2); c.result = R::PathNotFound; return kOk; }
-            c.out_objects.push_back(std::make_shared<IFile>(fs_, save_, p, mode, f));
+            auto file = std::make_shared<HostFile>(f);
+            if (fs_->Lent()) {
+                std::error_code ec;
+                std::vector<u8> all(static_cast<size_t>(stdfs::file_size(fs_->Host(p), ec)));
+                if (ec || !file->Read(0, all.data(), all.size())) { fs_->Release(p, mode & 2); c.result = R::PathNotFound; return kOk; }
+                file = std::make_shared<HostFile>(std::move(all));
+            }
+            c.out_objects.push_back(std::make_shared<IFile>(fs_, save_, p, mode, file));
             return kOk;
         }
         case 9: { // OpenDirectory(u32 mode) + path -> IDirectory
@@ -669,14 +684,12 @@ public:
             const std::string key = Utf8Of(dir);
             if (cfg_->open_saves.count(key)) { c.result = R::TargetLocked; return kOk; }
             stdfs::remove_all(dir / "working", ec);
-            stdfs::copy(dir / "committed", dir / "working", stdfs::copy_options::recursive, ec);
-            if (ec) { c.result = R::NotEnoughFreeSpaceSdCard; return kOk; }
             auto mount = std::shared_ptr<SaveMount>(new SaveMount{dir}, [cfg = cfg_, key](SaveMount* m) {
                 cfg->open_saves.erase(key);
                 delete m;
             });
             cfg_->open_saves.insert(key);
-            c.out_objects.push_back(std::make_shared<IFileSystem>(std::make_shared<HostFileSystem>(dir / "working"), mount, "fsp-srv:IFileSystem(save)"));
+            c.out_objects.push_back(std::make_shared<IFileSystem>(std::make_shared<HostFileSystem>(dir / "working", dir / "committed"), mount, "fsp-srv:IFileSystem(save)"));
             return kOk;
         }
         case 200: { // OpenDataStorageByCurrentProcess -> IStorage (the program's RomFS)

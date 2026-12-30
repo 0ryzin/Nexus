@@ -89,6 +89,22 @@ int main() {
         for (int k = 0; k < 5; ++k) { for (int f = 0; f < 200; ++f) { fs.Acquire("/f" + std::to_string(f), true); fs.Release("/f" + std::to_string(f), true); } all = std::min(all, time()); }
         std::printf("a commit of 201 files, 50 MiB: %.1f ms with one changed, %.1f ms with all\n", some, all);
     }
+    { // a mount that is only read makes no copy; the first change does
+        stdfs::remove_all(working);
+        HostFileSystem fs(working, committed);
+        nexus::u32 type = 0;
+        std::vector<HostFileSystem::Entry> list;
+        Check(fs.GetEntryType("/two", type).ok() && type == 1 && fs.List("/", list).ok() && list.size() > 200, "read without a copy");
+        Check(fs.Acquire("/two", false).ok() && fs.Lent() && fs.Commit(dir).ok() && !stdfs::exists(working), "and no copy is there");
+        fs.Release("/two", false);
+        const std::string was = Get(committed / "two");
+        Write(fs, "/two", "after");
+        Check(!fs.Lent() && Get(working / "two") == "after" && Get(committed / "two") == was, "a write goes to the copy");
+        Check(fs.Commit(dir).ok() && Get(committed / "two") == "after" && Tree(working) == Tree(committed), "and is committed");
+        stdfs::remove_all(working);
+        HostFileSystem gone(working, committed);
+        Check(gone.DeleteFile("/two").ok() && stdfs::exists(committed / "two") && !stdfs::exists(working / "two"), "a deletion too");
+    }
     std::error_code ec;
     stdfs::remove_all(dir, ec);
     std::printf("test_save_commit: %d passed, %d failed\n", passed, failed);

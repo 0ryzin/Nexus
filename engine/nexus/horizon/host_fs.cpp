@@ -53,6 +53,17 @@ stdfs::path HostFileSystem::Host(const std::string& p) const {
     return h;
 }
 
+Result HostFileSystem::Own() {
+    if (later_.empty()) return kernel::result::Success;
+    std::error_code ec;
+    stdfs::remove_all(later_, ec);
+    stdfs::copy(root_, later_, stdfs::copy_options::recursive, ec);
+    if (ec) return R::NotEnoughFreeSpaceSdCard;
+    root_ = std::move(later_);
+    later_.clear();
+    return kernel::result::Success;
+}
+
 bool HostFileSystem::Busy(const std::string& p) const {
     for (const auto& [k, v] : open_) {
         if (!v.first && !v.second) continue;
@@ -62,6 +73,7 @@ bool HostFileSystem::Busy(const std::string& p) const {
 }
 
 Result HostFileSystem::Acquire(const std::string& p, bool write) {
+    if (write) if (Result r = Own(); !r.ok()) return r;
     std::lock_guard<std::mutex> l(m_);
     auto& c = open_[p];
     if (c.second || (write && c.first)) return R::TargetLocked;
@@ -143,6 +155,7 @@ Result HostFileSystem::Commit(const stdfs::path& dir) {
 }
 
 Result HostFileSystem::CreateFile(const std::string& p, u64 size) {
+    if (Result r = Own(); !r.ok()) return r;
     const auto h = Host(p);
     std::error_code ec;
     if (p == "/") return R::PathAlreadyExists;
@@ -165,6 +178,7 @@ Result HostFileSystem::CreateFile(const std::string& p, u64 size) {
 }
 
 Result HostFileSystem::DeleteFile(const std::string& p) {
+    if (Result r = Own(); !r.ok()) return r;
     const auto h = Host(p);
     std::error_code ec;
     if (!stdfs::is_regular_file(h, ec)) return R::PathNotFound;
@@ -175,6 +189,7 @@ Result HostFileSystem::DeleteFile(const std::string& p) {
 }
 
 Result HostFileSystem::CreateDirectory(const std::string& p) {
+    if (Result r = Own(); !r.ok()) return r;
     const auto h = Host(p);
     std::error_code ec;
     if (p == "/" || stdfs::exists(h, ec)) return R::PathAlreadyExists;
@@ -184,6 +199,7 @@ Result HostFileSystem::CreateDirectory(const std::string& p) {
 }
 
 Result HostFileSystem::DeleteDirectory(const std::string& p, bool recursive) {
+    if (Result r = Own(); !r.ok()) return r;
     const auto h = Host(p);
     std::error_code ec;
     if (!stdfs::is_directory(h, ec)) return R::PathNotFound;
@@ -197,6 +213,7 @@ Result HostFileSystem::DeleteDirectory(const std::string& p, bool recursive) {
 }
 
 Result HostFileSystem::CleanDirectory(const std::string& p) {
+    if (Result r = Own(); !r.ok()) return r;
     const auto h = Host(p);
     std::error_code ec;
     if (!stdfs::is_directory(h, ec)) return R::PathNotFound;
@@ -208,6 +225,7 @@ Result HostFileSystem::CleanDirectory(const std::string& p) {
 }
 
 Result HostFileSystem::Rename(const std::string& from, const std::string& to, bool directory) {
+    if (Result r = Own(); !r.ok()) return r;
     const auto a = Host(from), b = Host(to);
     std::error_code ec;
     if (directory ? !stdfs::is_directory(a, ec) : !stdfs::is_regular_file(a, ec)) return R::PathNotFound;

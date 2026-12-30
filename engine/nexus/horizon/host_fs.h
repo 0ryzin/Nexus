@@ -46,7 +46,12 @@ kernel::Result NormalizePath(const std::string& in, std::string& out);
 class HostFileSystem {
 public:
     explicit HostFileSystem(std::filesystem::path root) : root_(std::move(root)) {}
+    // Save data that is only read so far: `source` is read, and copied to `root` when something is about to be changed. (A copy at each
+    // mount took 0.2 s, up to 1.7 with a virus scanner looking at each new file, 31 times in three minutes of one game.)
+    HostFileSystem(std::filesystem::path root, std::filesystem::path source) : root_(std::move(source)), later_(std::move(root)) {}
     const std::filesystem::path& root() const { return root_; }
+    bool Lent() const { return !later_.empty(); } // root() is still the source
+    kernel::Result Own();                         // from here on it is not
     std::filesystem::path Host(const std::string& normalized) const; // root / path
 
     kernel::Result CreateFile(const std::string& path, u64 size);
@@ -77,7 +82,7 @@ private:
     bool Busy(const std::string& path) const; // the path or anything below it is open
     void Touch(const std::string& path);
     bool Touched(const std::string& path) const; // the path or a directory that it is in (m_ held)
-    std::filesystem::path root_;
+    std::filesystem::path root_, later_;
     std::set<std::string> touched_; // since the last commit
     std::map<std::string, std::pair<u32, u32>> open_; // path -> (readers, writers)
     mutable std::mutex m_;
