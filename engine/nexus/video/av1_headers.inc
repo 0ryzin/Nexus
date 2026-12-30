@@ -524,37 +524,61 @@ struct Av1Decoder::Impl {
         const Sequence& s = j.s;
         const int w8 = h.mi_cols >> 1, h8 = h.mi_rows >> 1;
         const size_t stride = static_cast<size_t>(j.stride4 >> 1);
-        j.field.assign(stride * static_cast<size_t>(h8 + 1), Projected{});
-        const auto project = [&](int src, int sign) {
+        // Which pictures' motion counts is known first. What a vector points to is in the same 64 lines as where it was, so each 64 lines
+        // are worked out by themselves, by as many threads as there are.
+        struct Pass { const Frame* f; int sign; int factor[8]; i8 off[8]; }; // by reference of that picture; an offset of 0: left out
+        std::array<Pass, 5> passes;
+        int n = 0;
+        const auto add = [&](int src, int sign) {
             const Frame& f = *j.refs[static_cast<size_t>(src - 1)];
             if (f.mi_rows != h.mi_rows || f.mi_cols != h.mi_cols || f.type == INTRA_ONLY_FRAME || f.type == KEY_FRAME) return false;
             const int to_cur = Dist(s, h.order_hints[src], h.order);
-            for (int y = 0; y < h8; ++y)
-                for (int x = 0; x < w8; ++x) {
-                    const size_t at = static_cast<size_t>(y) * stride + static_cast<size_t>(x);
-                    const int ref = f.mv_refs[at];
-                    if (ref <= INTRA_FRAME) continue;
-                    const int off = Dist(s, h.order_hints[src], f.order_hints[ref]);
-                    if (std::abs(to_cur) > 31 || off > 31 || off <= 0) continue;
-                    const Mv mv = f.mvs[at];
-                    const auto one = [&](int v) { return Clip3(-16383, 16383, static_cast<int>(Round2S(i64{v} * Clip3(-31, 31, to_cur * sign) * Div_Mult[off], 14))); };
-                    const auto place = [&](int v8, int d, int max, int most) {
-                        const int base = v8 & ~7, o = d >= 0 ? d >> 6 : -(-d >> 6), v = v8 + sign * o;
-                        return v < 0 || v >= max || v < base - most || v >= base + 8 + most ? -1 : v;
-                    };
-                    const int py = place(y, one(mv.y), h8, 0), px = place(x, one(mv.x), w8, 8);
-                    if (py < 0 || px < 0) continue;
-                    j.field[static_cast<size_t>(py) * stride + static_cast<size_t>(px)] = {mv, static_cast<i8>(off)};
-                }
+            Pass& p = passes[static_cast<size_t>(n++)];
+            p = {&f, sign, {}, {}};
+            for (int ref = INTRA_FRAME + 1; ref < 8; ++ref) {
+                const int off = Dist(s, h.order_hints[src], f.order_hints[ref]);
+                if (std::abs(to_cur) > 31 || off > 31 || off <= 0) continue;
+                p.off[ref] = static_cast<i8>(off);
+                p.factor[ref] = Clip3(-31, 31, to_cur * sign) * Div_Mult[off];
+            }
             return true;
         };
         const Frame& last = *j.refs[0];
-        if (last.order_hints[ALTREF_FRAME] != h.order_hints[GOLDEN_FRAME]) project(LAST_FRAME, -1);
+        if (last.order_hints[ALTREF_FRAME] != h.order_hints[GOLDEN_FRAME]) add(LAST_FRAME, -1);
         int left = 1;
-        if (Dist(s, h.order_hints[BWDREF_FRAME], h.order) > 0 && project(BWDREF_FRAME, 1)) --left;
-        if (Dist(s, h.order_hints[ALTREF2_FRAME], h.order) > 0 && project(ALTREF2_FRAME, 1)) --left;
-        if (Dist(s, h.order_hints[ALTREF_FRAME], h.order) > 0 && left >= 0 && project(ALTREF_FRAME, 1)) --left;
-        if (left >= 0) project(LAST2_FRAME, -1);
+        if (Dist(s, h.order_hints[BWDREF_FRAME], h.order) > 0 && add(BWDREF_FRAME, 1)) --left;
+        if (Dist(s, h.order_hints[ALTREF2_FRAME], h.order) > 0 && add(ALTREF2_FRAME, 1)) --left;
+        if (Dist(s, h.order_hints[ALTREF_FRAME], h.order) > 0 && left >= 0 && add(ALTREF_FRAME, 1)) --left;
+        if (left >= 0) add(LAST2_FRAME, -1);
+        j.field.assign(stride * static_cast<size_t>(h8 + 1), Projected{});
+        if (!n) return;
+        const auto lines = [&](int from, int to) {
+            for (int k = 0; k < n; ++k) {
+                const Pass& p = passes[static_cast<size_t>(k)];
+                const Frame& f = *p.f;
+                const int sign = p.sign;
+                for (int y = from; y < to; ++y) {
+                    const i8* const refs = &f.mv_refs[static_cast<size_t>(y) * stride];
+                    const Mv* const mvs = &f.mvs[static_cast<size_t>(y) * stride];
+                    const int top = y & ~7, bottom = std::min(top + 8, h8);
+                    for (int x = 0; x < w8; ++x) {
+                        const int ref = refs[x];
+                        if (ref <= INTRA_FRAME || !p.off[ref]) continue;
+                        const Mv mv = mvs[x];
+                        const int factor = p.factor[ref]; // (at most 31 x 16384, and a vector's part 4095: 32 bits are enough)
+                        const auto moved = [&](int at, int v) { // Round2Signed by 14, then 6 bits towards zero: and where that is
+                            const int q = v * factor, d = std::min((std::abs(q) + 8192) >> 14, 16383) >> 6;
+                            return at + (q < 0 ? -sign * d : sign * d);
+                        };
+                        const int py = moved(y, mv.y), px = moved(x, mv.x), base = x & ~7;
+                        if (py < top || py >= bottom || px < std::max(base - 8, 0) || px >= std::min(base + 16, w8)) continue;
+                        j.field[static_cast<size_t>(py) * stride + static_cast<size_t>(px)] = {mv, p.off[ref]};
+                    }
+                }
+            }
+        };
+        const int parts = std::min((h8 + 7) >> 3, pool.size() + 1), rows = (h8 + 7) >> 3;
+        pool.Each(parts, [&](int k) { lines(rows * k / parts * 8, std::min(rows * (k + 1) / parts * 8, h8)); });
     }
     static void SaveMotion(Job& j) { // 7.19
         const Header& h = j.h;
@@ -749,6 +773,10 @@ Av1Decoder::~Av1Decoder() = default;
 void Av1Decoder::Reset() { impl_->Reset(); }
 void Av1Decoder::SetGrain(bool on) { impl_->grain_on = on; }
 void Av1Decoder::SetAhead(bool on) { impl_->ahead = on; }
+size_t Av1Decoder::Held() const { return impl_->pending.size(); }
+void Av1Decoder::TakeFinished(std::vector<Av1Picture>& out) {
+    while (!impl_->pending.empty() && impl_->pending.front().f->rows.load(std::memory_order_acquire) == INT_MAX) impl_->Give(out, impl_->pending.size() - 1);
+}
 void Av1Decoder::Drain(std::vector<Av1Picture>& out) { impl_->Give(out, 0); }
 std::string Av1Decoder::Decode(const u8* data, size_t size, std::vector<Av1Picture>& out, u64 tag) {
     impl_->tag = tag;

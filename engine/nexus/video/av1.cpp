@@ -17,6 +17,11 @@
 #include <stdexcept>
 #include <thread>
 
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#define NEXUS_AV1_SSE2 1
+#endif
+
 #include "video/av1_dsp.h"
 
 namespace nexus::video {
@@ -189,7 +194,34 @@ struct Symbols {
         }
         return s;
     }
-    template <size_t k> int S(u16 (&cdf)[k]) { return Get(cdf, static_cast<int>(k) - 1); }
+    // The same for four values, as nearly all of a coefficient's are, with the four steps side by side.
+    [[gnu::always_inline]] int Get4(u16* cdf) {
+#ifdef NEXUS_AV1_SSE2
+        if (have < 16) Fill();
+        const __m128i c = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(cdf)), inverse = _mm_sub_epi16(_mm_set1_epi16(-32768), c);
+        // ((r * (inverse >> 6)) >> 1) + 4 * (3 - i), r being the range's high byte: as the upper half of a product of 16 bits
+        const __m128i cut = _mm_add_epi16(_mm_mulhi_epu16(_mm_slli_epi16(_mm_srli_epi16(inverse, 6), 7), _mm_set1_epi16(static_cast<i16>(range & 0xFF00))), _mm_set_epi16(0, 0, 0, 0, 0, 4, 8, 12));
+        const __m128i value = _mm_set1_epi16(static_cast<i16>(window >> 48)), past = _mm_cmpeq_epi16(_mm_subs_epu16(cut, value), _mm_setzero_si128()); // where value >= cut
+        const int s = std::countr_zero(static_cast<u32>(_mm_movemask_epi8(past))) >> 1;
+        alignas(16) u16 at[10];
+        at[1] = static_cast<u16>(range);
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(at + 2), cut);
+        const u32 low = at[2 + s];
+        window -= u64{low} << 48;
+        Turn(at[1 + s] - low);
+        if (adapt) {
+            const u32 count = cdf[4];
+            const __m128i rate = _mm_cvtsi32_si128(static_cast<int>(5 + (count > 15) + (count > 31)));
+            const __m128i down = _mm_andnot_si128(past, _mm_srl_epi16(c, rate)), up = _mm_and_si128(past, _mm_srl_epi16(inverse, rate));
+            _mm_storel_epi64(reinterpret_cast<__m128i*>(cdf), _mm_add_epi16(_mm_sub_epi16(c, down), up));
+            cdf[4] = static_cast<u16>(count + (count < 32));
+        }
+        return s;
+#else
+        return Get(cdf, 4);
+#endif
+    }
+    template <size_t k> [[gnu::always_inline]] int S(u16 (&cdf)[k]) { if constexpr (k == 5) return Get4(cdf); else return Get(cdf, static_cast<int>(k) - 1); }
     int Bool() {
         if (have < 16) Fill();
         const u32 value = static_cast<u32>(window >> 48), cur = ((range >> 8) << 7) + 4;
@@ -514,6 +546,32 @@ struct Scans {
 #undef A
     }
     static const Scans& Of() { static const Scans s; return s; }
+};
+// All that reading a coefficient's level asks of its place, in the order of the scan: a word each. The place (10 bits), where its level is
+// kept among the others (11; a row has four more than the transform), the context's part that the place gives (6), and that of the
+// further levels in sevens (2). And for each number of coefficients the last row and column that is reached.
+struct Places {
+    struct One { std::vector<u32> at; std::vector<u8> rows, columns; };
+    One of[19][3]; // by transform and class: 0 both ways, 1 rows, 2 columns
+    Places() {
+        const Scans& scans = Scans::Of();
+        for (int tx = 0; tx < 19; ++tx)
+            for (int cls = 0; cls < 3; ++cls) {
+                const std::vector<u16>& scan = scans.own[tx][cls == 2 ? 1 : cls == 1 ? 2 : 0];
+                const int bwl = Tx_Width_Log2[Adjusted_Tx_Size[tx]], width = 1 << bwl;
+                One& o = of[tx][cls];
+                int rows = 0, columns = 0;
+                for (const u16 pos : scan) {
+                    const int row = pos >> bwl, col = pos & (width - 1);
+                    const u32 off = static_cast<u32>(cls == 0 ? Coeff_Base_Ctx_Offset[tx][std::min(row, 4)][std::min(col, 4)] : 26 + 5 * std::min(cls == 1 ? col : row, 2));
+                    const u32 more = !pos ? 0 : (cls == 0 ? row < 2 && col < 2 : cls == 1 ? !col : !row) ? 1 : 2;
+                    o.at.push_back(pos | static_cast<u32>(row * (width + 4) + col) << 10 | off << 21 | more << 27);
+                    o.rows.push_back(static_cast<u8>(rows = std::max(rows, row)));
+                    o.columns.push_back(static_cast<u8>(columns = std::max(columns, col)));
+                }
+            }
+    }
+    static const Places& Of() { static const Places p; return p; }
 };
 
 // The inverse division of section 7.11.3.7.

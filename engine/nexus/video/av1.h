@@ -44,6 +44,9 @@ public:
     // Pictures come one call later, so that their last filters run while the next frame is read already. Drain gives the last.
     void SetAhead(bool on);
     void Drain(std::vector<Av1Picture>& out);
+    // With `ahead`: the pictures that are not given out yet, and those of them that are finished, without a wait for the others.
+    size_t Held() const;
+    void TakeFinished(std::vector<Av1Picture>& out);
     // Forgets everything (a jump within a film).
     void Reset();
     // Without film grain the picture is what references use (for tests; films want it).

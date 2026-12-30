@@ -42,8 +42,8 @@ public:
             const std::string codec(name.begin(), std::find(name.begin(), name.end(), u8{0}));
             c.In(0, width_); c.In(4, height_);
             End(c.kernel);
-            movie_.reset();
-            if (video::Movie::Knows(codec)) { movie_ = std::make_unique<video::Movie>(codec); if (s_->told.insert("video " + codec).second) c.kernel.Notice("a movie begins: " + codec + ", " + std::to_string(width_) + "x" + std::to_string(height_)); }
+            if (movie_) { movie_->Flush(); movie_.reset(); } // (its images come back)
+            if (video::Movie::Knows(codec)) { movie_ = std::make_unique<video::Movie>(codec); movie_->Into([this](video::Movie::Shot& s) { return Place(s); }, [this](const std::vector<u32>& i) { TakeBack(i); }); if (s_->told.insert("video " + codec).second) c.kernel.Notice("a movie begins: " + codec + ", " + std::to_string(width_) + "x" + std::to_string(height_)); }
             else if (s_->told.insert("video " + codec).second)
                 c.kernel.Notice("a movie (" + codec + ", " + std::to_string(width_) + "x" + std::to_string(height_) + ") is shown black: NEXUS does not decode this kind yet");
             return kReplied;
@@ -60,7 +60,7 @@ public:
             if (!c.In(0, image)) return Refuse(c, kInvalidHandle);
             return HandOut(c, image);
         });
-        On(212, [this](CmifContext& c) { u32 image = 0; c.In(0, image); std::erase(free_, image); return kReplied; });
+        On(212, [this](CmifContext& c) { u32 image = 0; c.In(0, image); if (movie_) movie_->Without(image); const std::lock_guard<std::mutex> g(images_lock_); std::erase_if(free_, [image](const Image& i) { return i.number == image; }); return kReplied; });
         On(213, [this](CmifContext& c) { // the next finished picture
             if (done_.empty()) return Refuse(c, kNoPicture);
             const Picture p = done_.front();
@@ -71,12 +71,13 @@ public:
         });
         On(8, [this](CmifContext&) { Forget(); ended_ = clocked_ = false; return kReplied; });
         On(207, [this](CmifContext& c) { End(c.kernel); Forget(); running_ = ended_ = false; stopped_ = true; Release(); return kReplied; });
-        On(115, [this](CmifContext&) { running_ = false; stopped_ = true; Release(); free_.clear(); return kReplied; });
+        On(115, [this](CmifContext&) { running_ = false; stopped_ = true; Release(); const std::lock_guard<std::mutex> g(images_lock_); free_.clear(); return kReplied; });
     }
-    ~VideoDecoder() override { if (syncpoint_) { Release(); s_->gpu->syncpoints.Free(syncpoint_); } }
+    ~VideoDecoder() override { movie_.reset(); if (syncpoint_) { Release(); s_->gpu->syncpoints.Free(syncpoint_); } }
 
 private:
-    struct Picture { u32 image = 0, width = 0, height = 0; u64 time = 0; bool last = false; std::shared_ptr<mem::AddressSpace> memory; };
+    struct Picture { u32 image = 0, width = 0, height = 0; u64 time = 0; bool last = false; };
+    struct Image { u32 number = 0; bool there = false; u64 at = 0; video::Movie::Shape shape; std::shared_ptr<mem::AddressSpace> memory; u64 bytes = 0; };
     static constexpr size_t kRoom = 24; // compressed frames that wait
     bool Decodes(u32 id) const { const auto i = s_->images.find(id); return i != s_->images.end() && i->second.decoder; }
     HandlerStatus Submit(CmifContext& c) { // {u64 time in us, u8 the last}: a compressed frame
@@ -92,7 +93,7 @@ private:
             for (const auto& [id, im] : s_->images) if (im.decoder) { movie_->SetShape(ShapeOf(DecoderLayout(im.preference))); break; }
             movie_->Submit(std::move(data), time, last != 0);
         } else if (data.empty() && last && !waiting_.empty()) waiting_.back().last = true;
-        else waiting_.push_back({0, width_, height_, time, last != 0, c.client.memory});
+        else waiting_.push_back({0, width_, height_, time, last != 0});
         ended_ = last != 0;
         Fill(c.kernel);
         c.Out<u64>(++submitted_);
@@ -104,8 +105,20 @@ private:
             if (!syncpoint_) return c.Gap("no free syncpoint for a video decoder");
             handed_ = written_ = s_->gpu->syncpoints.Value(syncpoint_);
         }
-        std::erase(free_, image);
-        free_.push_back(image);
+        memory_ = c.client.memory;
+        {
+            Image i{image, false, 0, {}, memory_};
+            if (const auto n = s_->images.find(image); n != s_->images.end() && n->second.decoder) {
+                const DecoderLayout l(n->second.preference);
+                i.shape = ShapeOf(l);
+                i.bytes = l.size;
+                if (const auto m = s_->memories.find(n->second.memory); m != s_->memories.end() && m->second.address) { i.there = true; i.at = m->second.address + n->second.offset; }
+            }
+            const std::lock_guard<std::mutex> g(images_lock_);
+            std::erase_if(free_, [image](const Image& o) { return o.number == image; });
+            free_.push_back(std::move(i));
+        }
+        if (movie_) movie_->Images();
         const u32 value = ++handed_;
         // After its end images still come back: no picture will fill them, and what waits for them goes on. Before its start
         // they wait for the first pictures (Ocarina of Time hands them over first; taken away, its title film never began).
@@ -124,7 +137,7 @@ private:
     void End(kernel::Kernel& k) { // the report of a film
         if (!movie_) return;
         const auto t = movie_->Tell();
-        if (t.pictures) k.Notice("a movie (" + t.kind + "): " + std::to_string(t.pictures) + " pictures decoded, " + Tenths(t.average_ms) + " ms each, the longest " + Tenths(t.longest_ms) + " ms; " + std::to_string(late_) + " came late");
+        if (t.pictures) k.Notice("a movie (" + t.kind + "): " + std::to_string(t.pictures) + " pictures decoded, " + Tenths(t.average_ms) + " ms each, the longest " + Tenths(t.longest_ms) + " ms; " + std::to_string(late_) + " came late; a frame has " + Tenths(t.kib) + " KiB, and " + Tenths(t.waiting) + " were there already when one came");
         late_ = 0;
     }
     static std::string Tenths(double v) { const int n = static_cast<int>(v * 10 + 0.5); return std::to_string(n / 10) + "." + std::to_string(n % 10); }
@@ -132,9 +145,9 @@ private:
     void Fill(kernel::Kernel& k) {
         if (movie_)
             if (std::string e = movie_->Tell().error; !e.empty() && s_->told.insert("movie " + e).second) k.Notice("a movie's frame could not be decoded: " + e);
-        while (!free_.empty()) {
-            const video::Movie::Shot* const shot = movie_ ? movie_->Next() : nullptr;
-            if (!shot && waiting_.empty()) return;
+        for (;;) {
+            const video::Movie::Shot* const shot = movie_ ? movie_->Next() : nullptr; // (its picture is in its image)
+            if (!shot && (movie_ || waiting_.empty() || free_.empty())) return;
             const u64 time = shot ? shot->time : waiting_.front().time;
             const i64 now = static_cast<i64>(k.Ticks() * 10 / 192), due = static_cast<i64>(time) + clock_;
             if (!clocked_ || time < last_time_ || now - due > 3'000'000 || due - now > 3'000'000) { clocked_ = true; clock_ = now - static_cast<i64>(time); }
@@ -142,28 +155,49 @@ private:
             else if (now - due > 20'000) ++late_;
             last_time_ = time;
             Picture p;
-            if (shot) { p.width = shot->width; p.height = shot->height; p.time = time; p.last = shot->last; p.memory = memory_; }
-            else { p = waiting_.front(); waiting_.pop_front(); }
-            p.image = free_.front();
-            free_.pop_front();
-            if (const auto i = s_->images.find(p.image); i != s_->images.end() && i->second.decoder) {
-                const DecoderLayout l(i->second.preference);
-                p.width = std::min(p.width, l.width);
-                p.height = std::min(p.height, l.height);
-                if (const auto m = s_->memories.find(i->second.memory); m != s_->memories.end() && m->second.address && p.memory) {
-                    const u64 at = m->second.address + i->second.offset;
-                    if (shot && shot->luma && shot->shape == ShapeOf(l)) {
-                        p.memory->Write(at, shot->luma->data(), shot->luma->size());
-                        if (shot->chroma) p.memory->Write(at + l.chroma, shot->chroma->data(), shot->chroma->size());
-                    } else if (l.format) Paint(*p.memory, at, l.size, 0xFF000000u);
-                    else { Paint(*p.memory, at, l.chroma, 0x10101010u); Paint(*p.memory, at + l.chroma, l.size - l.chroma, 0x80808080u); }
-                }
+            if (shot) { p.image = shot->image; p.width = shot->width; p.height = shot->height; p.time = time; p.last = shot->last; movie_->Pop(); }
+            else {
+                p = waiting_.front();
+                waiting_.pop_front();
+                Image i;
+                { const std::lock_guard<std::mutex> g(images_lock_); i = std::move(free_.front()); free_.pop_front(); }
+                p.image = i.number;
+                if (i.shape.width) { p.width = std::min(p.width, i.shape.width); p.height = std::min(p.height, i.shape.height); }
+                Black(i);
             }
-            if (shot) movie_->Pop();
-            p.memory.reset();
             done_.push_back(p);
             Step();
         }
+    }
+    // On the film's own thread: a picture into the next image, before its time. (With the kernel's lock held, three megabytes for each
+    // picture made every core wait.)
+    bool Place(video::Movie::Shot& s) {
+        Image i;
+        {
+            const std::lock_guard<std::mutex> g(images_lock_);
+            if (free_.empty()) return false;
+            i = std::move(free_.front());
+            free_.pop_front();
+        }
+        s.image = i.number;
+        if (i.shape.width) { s.width = std::min(s.width, i.shape.width); s.height = std::min(s.height, i.shape.height); }
+        if (i.there && s.luma && s.shape == i.shape) {
+            i.memory->Write(i.at, s.luma->data(), s.luma->size());
+            if (s.chroma) i.memory->Write(i.at + i.shape.chroma, s.chroma->data(), s.chroma->size());
+        } else Black(i);
+        const std::lock_guard<std::mutex> g(images_lock_);
+        placed_[i.number] = std::move(i);
+        return true;
+    }
+    void TakeBack(const std::vector<u32>& images) { // of pictures that nobody will see, for the next ones
+        const std::lock_guard<std::mutex> g(images_lock_);
+        for (auto n = images.rbegin(); n != images.rend(); ++n)
+            if (const auto i = placed_.find(*n); i != placed_.end() && std::none_of(free_.begin(), free_.end(), [&](const Image& o) { return o.number == *n; })) free_.push_front(i->second);
+    }
+    void Black(const Image& i) {
+        if (!i.there || !i.memory) return;
+        if (i.shape.format != video::Movie::Format::Nv12) Paint(*i.memory, i.at, i.bytes, 0xFF000000u);
+        else { Paint(*i.memory, i.at, i.shape.chroma, 0x10101010u); Paint(*i.memory, i.at + i.shape.chroma, i.bytes - i.shape.chroma, 0x80808080u); }
     }
     void Paint(mem::AddressSpace& memory, u64 at, u64 bytes, u32 word) {
         const std::vector<u32> row(0x4000, word);
@@ -178,7 +212,9 @@ private:
     u32 late_ = 0;
     EventPtr ready_ = std::make_shared<kernel::ReadableEvent>();
     std::deque<Picture> waiting_, done_;
-    std::deque<u32> free_;
+    std::mutex images_lock_;           // of these two: the film's thread takes from them
+    std::deque<Image> free_;
+    std::map<u32, Image> placed_;      // as they were when a picture went into them
     u32 width_ = 0, height_ = 0, syncpoint_ = 0, handed_ = 0, written_ = 0;
     u64 submitted_ = 0;
     i64 clock_ = 0;      // from a picture's time to the time of day, us

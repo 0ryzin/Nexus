@@ -18,6 +18,7 @@
 #include <deque>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <set>
 
 #include "gpu/gpu.h"

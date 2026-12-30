@@ -251,8 +251,128 @@ template <class P> void Hadamard(i32* c, void* dv, ptrdiff_t ds, int bits) {
 }
 
 // ---- deblocking ----
+#if defined(__SSE2__)
+AV1_IN __m128i Either(__m128i m, __m128i a, __m128i b) { return _mm_or_si128(_mm_and_si128(m, a), _mm_andnot_si128(m, b)); }
+AV1_IN void Turn8(__m128i v[8]) { // rows of eight to columns
+    __m128i a[8], b[8];
+    for (int i = 0; i < 4; ++i) { a[2 * i] = _mm_unpacklo_epi16(v[2 * i], v[2 * i + 1]); a[2 * i + 1] = _mm_unpackhi_epi16(v[2 * i], v[2 * i + 1]); }
+    for (int i = 0; i < 2; ++i) {
+        b[4 * i] = _mm_unpacklo_epi32(a[4 * i], a[4 * i + 2]); b[4 * i + 1] = _mm_unpackhi_epi32(a[4 * i], a[4 * i + 2]);
+        b[4 * i + 2] = _mm_unpacklo_epi32(a[4 * i + 1], a[4 * i + 3]); b[4 * i + 3] = _mm_unpackhi_epi32(a[4 * i + 1], a[4 * i + 3]);
+    }
+    for (int i = 0; i < 4; ++i) { v[2 * i] = _mm_unpacklo_epi64(b[i], b[i + 4]); v[2 * i + 1] = _mm_unpackhi_epi64(b[i], b[i + 4]); }
+}
+// Up to eight lines at once: v[0..15] are the samples from eight before the edge to eight after it, each of all lines. What is changed:
+// v[8 - n .. 7 + n], n being the result (0: nothing).
+AV1_IN int DeblockLines(__m128i v[16], int taps, int limit, int blimit, int thresh, int bits) {
+    const int up = bits - 8;
+    const auto same = [](int x) AV1_LAMBDA { return _mm_set1_epi16(static_cast<i16>(x)); };
+    const auto apart = [](__m128i a, __m128i b) AV1_LAMBDA { return _mm_or_si128(_mm_subs_epu16(a, b), _mm_subs_epu16(b, a)); };
+    const auto most = [](__m128i a, __m128i b) AV1_LAMBDA { return _mm_max_epi16(a, b); };
+    __m128i* const p = v + 7; // p[-k]: k + 1 before the edge
+    __m128i* const q = v + 8;
+    const __m128i lim = same(limit << up), d1 = apart(p[-1], p[0]), e1 = apart(q[1], q[0]);
+    __m128i worst = most(d1, e1);
+    if (taps >= 6) worst = most(worst, most(apart(p[-2], p[-1]), apart(q[2], q[1])));
+    if (taps >= 8) worst = most(worst, most(apart(p[-3], p[-2]), apart(q[3], q[2])));
+    const __m128i step = _mm_add_epi16(_mm_slli_epi16(apart(p[0], q[0]), 1), _mm_srli_epi16(apart(p[-1], q[1]), 1));
+    const __m128i off = _mm_or_si128(_mm_cmpgt_epi16(worst, lim), _mm_cmpgt_epi16(step, same(blimit << up)));
+    if (_mm_movemask_epi8(off) == 0xFFFF) return 0;
+    const __m128i one = same(1 << up);
+    __m128i flat = _mm_setzero_si128();
+    if (taps >= 6) {
+        __m128i far = most(most(d1, e1), most(apart(p[-2], p[0]), apart(q[2], q[0])));
+        if (taps >= 8) far = most(far, most(apart(p[-3], p[0]), apart(q[3], q[0])));
+        flat = _mm_andnot_si128(_mm_or_si128(off, _mm_cmpgt_epi16(far, one)), _mm_set1_epi16(-1));
+    }
+    const int all = _mm_movemask_epi8(off), even = _mm_movemask_epi8(flat);
+    __m128i n[4] = {p[-1], p[0], q[0], q[1]}; // by the short filter
+    if ((all | even) != 0xFFFF) {
+        const __m128i hev = _mm_cmpgt_epi16(most(d1, e1), same(thresh << up)), lo = same(-(1 << (bits - 1))), hi = same((1 << (bits - 1)) - 1), mid = same(0x80 << up);
+        const auto keep = [&](__m128i x) AV1_LAMBDA { return _mm_min_epi16(_mm_max_epi16(x, lo), hi); };
+        const __m128i ps1 = _mm_sub_epi16(p[-1], mid), ps0 = _mm_sub_epi16(p[0], mid), qs0 = _mm_sub_epi16(q[0], mid), qs1 = _mm_sub_epi16(q[1], mid), d = _mm_sub_epi16(qs0, ps0);
+        const __m128i f = keep(_mm_add_epi16(_mm_and_si128(hev, keep(_mm_sub_epi16(ps1, qs1))), _mm_add_epi16(d, _mm_add_epi16(d, d))));
+        const __m128i f1 = _mm_srai_epi16(keep(_mm_add_epi16(f, same(4))), 3), f2 = _mm_srai_epi16(keep(_mm_add_epi16(f, same(3))), 3);
+        const __m128i f3 = _mm_andnot_si128(hev, _mm_srai_epi16(_mm_add_epi16(f1, same(1)), 1));
+        n[0] = _mm_add_epi16(keep(_mm_add_epi16(ps1, f3)), mid);
+        n[1] = _mm_add_epi16(keep(_mm_add_epi16(ps0, f2)), mid);
+        n[2] = _mm_add_epi16(keep(_mm_sub_epi16(qs0, f1)), mid);
+        n[3] = _mm_add_epi16(keep(_mm_sub_epi16(qs1, f3)), mid);
+        for (int i = 0; i < 4; ++i) n[i] = Either(off, v[6 + i], n[i]);
+    }
+    if (!even) { for (int i = 0; i < 4; ++i) v[6 + i] = n[i]; return 2; }
+    const auto sum = [](auto... x) AV1_LAMBDA { __m128i s = _mm_setzero_si128(); ((s = _mm_add_epi16(s, x)), ...); return s; };
+    const auto eighth = [&](__m128i s) AV1_LAMBDA { return _mm_srli_epi16(_mm_add_epi16(s, same(4)), 3); };
+    const __m128i p0 = p[0], p1 = p[-1], p2 = p[-2], q0 = q[0], q1 = q[1], q2 = q[2];
+    if (taps == 6) {
+        const __m128i m[4] = {eighth(sum(p2, p2, p2, p1, p1, p0, p0, q0)), eighth(sum(p2, p1, p1, p0, p0, q0, q0, q1)), eighth(sum(p1, p0, p0, q0, q0, q1, q1, q2)), eighth(sum(p0, q0, q0, q1, q1, q2, q2, q2))};
+        for (int i = 0; i < 4; ++i) v[6 + i] = Either(flat, m[i], n[i]);
+        return 2;
+    }
+    const __m128i p3 = p[-3], q3 = q[3], middle = sum(p2, p1, p0, q0, q1, q2);
+    __m128i m[6] = {eighth(sum(p3, p3, p3, p2, p2, p1, p0, q0)), eighth(sum(p3, p3, p2, p1, p1, p0, q0, q1)), eighth(sum(p3, middle, p0)),
+                    eighth(sum(middle, q0, q3)), eighth(sum(p1, p0, q0, q1, q1, q2, q3, q3)), eighth(sum(p0, q0, q1, q2, q2, q3, q3, q3))};
+    __m128i flat2 = _mm_setzero_si128();
+    if (taps == 14) {
+        const __m128i far = most(most(most(apart(p[-6], p0), apart(q[6], q0)), most(apart(p[-5], p0), apart(q[5], q0))), most(apart(p[-4], p0), apart(q[4], q0)));
+        flat2 = _mm_andnot_si128(_mm_cmpgt_epi16(far, one), flat);
+    }
+    __m128i wide[12];
+    const bool any = _mm_movemask_epi8(flat2) != 0;
+    if (any) { // thirteen samples around each, the middle three twice: the sum moves on by what comes in and goes out
+        const auto at = [&](int k) AV1_LAMBDA { return v[1 + (k < 0 ? 0 : k > 13 ? 13 : k)]; };
+        __m128i s = same(8);
+        for (int k = -5; k <= 7; ++k) s = _mm_add_epi16(s, at(k));
+        for (int i = 1; i < 13; ++i) {
+            wide[i - 1] = _mm_srli_epi16(sum(s, at(i - 1), at(i), at(i + 1)), 4);
+            s = _mm_add_epi16(s, _mm_sub_epi16(at(i + 7), at(i - 6)));
+        }
+    }
+    for (int i = 0; i < 6; ++i) v[5 + i] = Either(flat, m[i], i >= 1 && i <= 4 ? n[i - 1] : v[5 + i]);
+    if (!any) return 3;
+    for (int i = 0; i < 12; ++i) v[2 + i] = Either(flat2, wide[i], v[2 + i]);
+    return 6;
+}
+template <class P> AV1_IN void Store4(P* to, __m128i v) {
+    if constexpr (sizeof(P) == 1) { const int w = _mm_cvtsi128_si32(_mm_packus_epi16(v, v)); std::memcpy(to, &w, 4); } else _mm_storel_epi64(reinterpret_cast<__m128i*>(to), v);
+}
+template <class P> AV1_IN void Store8(P* to, __m128i v) {
+    if constexpr (sizeof(P) == 1) _mm_storel_epi64(reinterpret_cast<__m128i*>(to), _mm_packus_epi16(v, v)); else _mm_storeu_si128(reinterpret_cast<__m128i*>(to), v);
+}
+#endif
 template <class P> void Deblock(void* pv, ptrdiff_t s, ptrdiff_t along, int count, int taps, int limit, int blimit, int thresh, int bits) {
     P* p = static_cast<P*>(pv);
+#if defined(__SSE2__)
+    if (bits <= 10) { // four or eight lines
+        for (; count > 0; count -= 8, p += 8 * along) {
+            const bool four = count < 8;
+            __m128i v[16];
+            const int reach = taps == 4 ? 2 : taps == 6 ? 3 : taps == 8 ? 4 : 7;
+            if (along == 1) {
+                for (int k = -reach; k < reach; ++k) v[8 + k] = four ? Load4(p + k * s) : Load8(p + k * s);
+                const int n = DeblockLines(v, taps, limit, blimit, thresh, bits);
+                for (int k = -n; k < n; ++k) if (four) Store4(p + k * s, v[8 + k]); else Store8(p + k * s, v[8 + k]);
+            } else { // lines side by side in memory are rows here
+                const int lines = four ? 4 : 8;
+                const auto load = [&](int from) AV1_LAMBDA {
+                    __m128i* const w = v + 8 + from;
+                    for (int y = 0; y < 8; ++y) w[y] = y < lines ? Load8(p + y * along + from) : _mm_setzero_si128();
+                    Turn8(w);
+                };
+                const auto store = [&](int from) AV1_LAMBDA {
+                    __m128i w[8];
+                    for (int y = 0; y < 8; ++y) w[y] = v[8 + from + y];
+                    Turn8(w);
+                    for (int y = 0; y < lines; ++y) Store8(p + y * along + from, w[y]);
+                };
+                if (reach <= 4) load(-4); else { load(-8); load(0); }
+                const int n = DeblockLines(v, taps, limit, blimit, thresh, bits);
+                if (n > 4) { store(-8); store(0); } else if (n) store(-4);
+            }
+        }
+        return;
+    }
+#endif
     const int up = bits - 8, one = 1 << up;
     limit <<= up; blimit <<= up; thresh <<= up;
     const auto far = [](int a, int b, int t) { return (a > b ? a - b : b - a) > t; };

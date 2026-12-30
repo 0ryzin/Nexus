@@ -24,7 +24,8 @@ struct Movie::Codec {
     virtual ~Codec() = default;
     virtual std::string Decode(const std::vector<u8>& d, u64 time, std::vector<Decoded>& out) = 0;
     virtual void End(std::vector<Decoded>&) {}  // no more frames
-    virtual void Idle(std::vector<Decoded>&) {} // no more for now: what is finished but for a later call
+    virtual size_t Held() const { return 0; }      // pictures that threads still work on, or that wait for a later call
+    virtual void Finished(std::vector<Decoded>&) {} // those of them that are done
     virtual void Reset() = 0;
 };
 
@@ -47,7 +48,8 @@ struct Movie::Av1 final : Codec {
         }
     }
     void End(std::vector<Decoded>& out) override { std::vector<Av1Picture> p; d.Drain(p); Take(p, out); }
-    void Idle(std::vector<Decoded>& out) override { End(out); }
+    size_t Held() const override { return d.Held(); }
+    void Finished(std::vector<Decoded>& out) override { std::vector<Av1Picture> p; d.TakeFinished(p); Take(p, out); }
     void Reset() override { d.Reset(); }
 };
 struct Movie::Vp9 final : Codec {
@@ -123,18 +125,26 @@ Movie::Movie(const std::string& c) {
     else codec_ = std::make_unique<H264>();
     told_.kind = c;
     thread_ = std::thread([this] { Work(); });
+    hand_ = std::thread([this] { Hand(); });
 }
 Movie::~Movie() {
     { std::lock_guard<std::mutex> g(m_); stop_ = true; }
     cv_.notify_all();
     thread_.join();
+    hand_.join();
 }
 void Movie::SetShape(const Shape& s) {
     { std::lock_guard<std::mutex> g(m_); if (shape_ == s) return; shape_ = s; }
     cv_.notify_all();
 }
 void Movie::Submit(std::vector<u8> data, u64 time, bool last) {
-    { std::lock_guard<std::mutex> g(m_); in_.push_back({std::move(data), time, last}); }
+    {
+        std::lock_guard<std::mutex> g(m_);
+        ++submits_;
+        waited_ += in_.size() + made_.size() + out_.size();
+        bytes_ += data.size();
+        in_.push_back({std::move(data), time, last});
+    }
     cv_.notify_all();
 }
 size_t Movie::Waiting() const { std::lock_guard<std::mutex> g(m_); return in_.size(); }
@@ -144,18 +154,51 @@ void Movie::Pop() {
     cv_.notify_all();
 }
 void Movie::Flush() {
-    { std::lock_guard<std::mutex> g(m_); in_.clear(); out_.clear(); ++turn_; }
+    std::vector<u32> images;
+    {
+        std::lock_guard<std::mutex> g(m_);
+        for (const Shot& s : out_) images.push_back(s.image);
+        in_.clear();
+        made_.clear();
+        out_.clear();
+        ++turn_;
+    }
+    if (back_ && !images.empty()) back_(images);
     cv_.notify_all();
+}
+void Movie::Into(std::function<bool(Shot&)> place, std::function<void(const std::vector<u32>&)> back) {
+    std::lock_guard<std::mutex> g(m_);
+    place_ = std::move(place);
+    back_ = std::move(back);
+}
+void Movie::Images() { { std::lock_guard<std::mutex> g(m_); ++images_; } cv_.notify_all(); }
+void Movie::Without(u32 image) {
+    std::lock_guard<std::mutex> g(m_);
+    if (place_) std::erase_if(out_, [image](const Shot& s) { return s.image == image; });
 }
 Movie::Told Movie::Tell() {
     std::lock_guard<std::mutex> g(m_);
     Told t = told_;
     t.average_ms = told_.pictures ? total_ms_ / static_cast<double>(told_.pictures) : 0;
+    if (submits_) { t.waiting = static_cast<double>(waited_) / static_cast<double>(submits_); t.kib = static_cast<double>(bytes_) / 1024 / static_cast<double>(submits_); }
     told_.error.clear();
     return t;
 }
 
-Movie::Shot Movie::Shape_(const Decoded& d, const Shape& s) const {
+std::shared_ptr<std::vector<u8>> Movie::Room(size_t bytes) { // (new memory for each picture cost as much as the picture)
+    for (auto& r : rooms_) if (r.use_count() == 1) { r->resize(bytes); return r; }
+    rooms_.push_back(std::make_shared<std::vector<u8>>(bytes));
+    return rooms_.back();
+}
+struct Movie::Item {
+    Decoded picture;
+    bool there = false; // else the picture before once more
+    bool end = false;   // nothing: the one before was the last
+    u64 time = 0;
+    bool last = false;
+    Shape shape;
+};
+Movie::Shot Movie::Shape_(const Decoded& d, const Shape& s) {
     Shot o;
     o.time = d.time;
     o.shape = s;
@@ -163,7 +206,7 @@ Movie::Shot Movie::Shape_(const Decoded& d, const Shape& s) const {
     o.height = std::min(d.height, s.height);
     const int down = static_cast<int>(d.bits) - 8;
     const bool wide = d.bits > 8;
-    auto luma = std::make_shared<std::vector<u8>>(s.pitch * o.height);
+    auto luma = Room(s.pitch * o.height);
     if (s.format == Format::Nv12) {
         for (u32 y = 0; y < o.height; ++y) {
             u8* const to = luma->data() + s.pitch * y;
@@ -171,8 +214,9 @@ Movie::Shot Movie::Shape_(const Decoded& d, const Shape& s) const {
             if (wide) Row<u16>(from, o.width, down, to); else Row<u8>(from, o.width, 0, to);
         }
         const u32 cw = (o.width + 1) / 2, ch = (o.height + 1) / 2;
-        auto chroma = std::make_shared<std::vector<u8>>(s.pitch * ch, u8{128});
-        if (!d.mono)
+        auto chroma = Room(s.pitch * ch);
+        if (d.mono) std::fill(chroma->begin(), chroma->end(), u8{128});
+        else
             for (u32 y = 0; y < ch; ++y) {
                 const size_t row = std::min<size_t>(size_t{y} << (d.sub_y ? 0 : 1), (d.height - 1) >> d.sub_y);
                 const u32 n = std::min(cw, static_cast<u32>(s.pitch / 2));
@@ -210,21 +254,31 @@ void Movie::Work() {
     std::unique_lock<std::mutex> g(m_);
     u64 turn = 0;
     for (;;) {
-        cv_.wait(g, [&] { return stop_ || turn != turn_ || (!in_.empty() && out_.size() < kAhead && shape_.width); });
+        // The next frame is begun as soon as it is there, while threads still work on those before it, and each picture is given out as
+        // soon as it is done. (To wait for all of them when nothing else was there yet made it one picture at a time for a program
+        // that hands over a frame for each picture it shows.)
+        const auto something = [&] { return stop_ || turn != turn_ || (!in_.empty() && out_.size() + made_.size() < kAhead && shape_.width); };
+        std::vector<Decoded> pictures;
+        while (!something()) {
+            if (!codec_->Held()) { cv_.wait(g); continue; }
+            cv_.wait_for(g, std::chrono::microseconds(500));
+            if (something()) break;
+            codec_->Finished(pictures);
+            if (!pictures.empty()) break;
+        }
         if (stop_) return;
-        if (turn != turn_) { turn = turn_; g.unlock(); codec_->Reset(); g.lock(); continue; }
-        const Piece p = std::move(in_.front());
-        in_.pop_front();
+        if (turn != turn_) { turn = turn_; g.unlock(); pictures.clear(); codec_->Reset(); g.lock(); continue; }
+        Piece p;
+        const bool fresh = pictures.empty();
+        if (fresh) { p = std::move(in_.front()); in_.pop_front(); }
         const Shape shape = shape_;
-        const bool more = !in_.empty();
         g.unlock();
         const auto start = std::chrono::steady_clock::now();
-        std::vector<Decoded> pictures;
         std::string error;
         if (!p.data.empty()) { const Work::Timer timer(Work::Films, p.data.size()); error = codec_->Decode(p.data, p.time, pictures); }
-        if (p.last) codec_->End(pictures); else if (!more) codec_->Idle(pictures);
-        std::vector<Shot> shots;
-        for (const Decoded& d : pictures) if (d.width && d.height && d.plane[0]) shots.push_back(Shape_(d, shape));
+        if (p.last) codec_->End(pictures); else if (fresh) codec_->Finished(pictures);
+        std::vector<Item> items;
+        for (Decoded& d : pictures) if (d.width && d.height && d.plane[0]) { Item n; n.time = d.time; n.picture = std::move(d); n.there = true; n.shape = shape; items.push_back(std::move(n)); }
         pictures.clear();
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         g.lock();
@@ -232,24 +286,56 @@ void Movie::Work() {
         if (turn != turn_) continue;
         if (!error.empty() && told_.error.empty()) told_.error = error;
         if (!p.data.empty()) { total_ms_ += ms; told_.longest_ms = std::max(told_.longest_ms, ms); }
-        told_.pictures += shots.size();
-        if (!error.empty() && shots.empty()) { // the picture before stays: the program counts on one for each frame
-            Shot s = before_;
-            s.time = p.time;
-            s.shape = shape;
-            if (!s.luma || !(before_.shape == shape)) { s.width = shape.width; s.height = shape.height; s.luma.reset(); s.chroma.reset(); } // (none: black)
-            shots.push_back(std::move(s));
+        told_.pictures += items.size();
+        if (!error.empty() && items.empty()) { Item n; n.time = p.time; n.shape = shape; items.push_back(std::move(n)); } // the picture before stays: the program counts on one for each frame
+        if (p.last && items.empty()) { Item n; n.end = true; n.time = p.time; n.shape = shape; items.push_back(std::move(n)); }
+        if (p.last) items.back().last = true;
+        for (Item& n : items) made_.push_back(std::move(n));
+        cv_.notify_all();
+    }
+}
+
+void Movie::Hand() {
+    std::unique_lock<std::mutex> g(m_);
+    Shot before; // shown again when a frame cannot be decoded
+    for (;;) {
+        cv_.wait(g, [&] { return stop_ || !made_.empty(); });
+        if (stop_) return;
+        const u64 turn = turn_;
+        Item n = std::move(made_.front());
+        made_.pop_front();
+        if (n.end && !out_.empty()) { out_.back().last = true; continue; }
+        g.unlock();
+        Shot s;
+        if (n.there) s = Shape_(n.picture, n.shape);
+        else {
+            s = before;
+            s.time = n.end ? std::max(n.time, before.time) : n.time;
+            s.shape = n.shape;
+            s.image = 0;
+            if (!s.luma || !(before.shape == n.shape)) { s.width = n.shape.width; s.height = n.shape.height; s.luma.reset(); s.chroma.reset(); } // (none: black)
         }
-        if (p.last && shots.empty()) {
-            if (!out_.empty()) { out_.back().last = true; continue; }
-            Shot s = before_;
-            s.time = std::max(p.time, before_.time);
-            s.shape = shape;
-            if (!s.luma || !(before_.shape == shape)) { s.width = shape.width; s.height = shape.height; s.luma.reset(); s.chroma.reset(); }
-            shots.push_back(std::move(s));
+        n.picture = {};
+        s.last = n.last;
+        before = s;
+        g.lock();
+        bool placed = !place_;
+        while (!placed && !stop_ && turn == turn_) { // (an image that comes between the question and the wait: Images takes the lock)
+            const u64 asked = images_;
+            g.unlock();
+            placed = place_(s);
+            g.lock();
+            if (!placed) cv_.wait(g, [&] { return stop_ || turn != turn_ || images_ != asked; });
         }
-        if (p.last && !shots.empty()) shots.back().last = true;
-        for (Shot& s : shots) { before_ = s; before_.last = false; out_.push_back(std::move(s)); }
+        if (stop_) return;
+        if (turn != turn_) {
+            before = {};
+            if (placed && back_) { g.unlock(); back_({s.image}); g.lock(); }
+            continue;
+        }
+        if (place_) { s.luma.reset(); s.chroma.reset(); }
+        out_.push_back(std::move(s));
+        cv_.notify_all();
     }
 }
 

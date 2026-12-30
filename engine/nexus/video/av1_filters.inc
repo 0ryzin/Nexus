@@ -99,9 +99,15 @@ private:
             if (r * 4 >= h_.h || (pass && !r)) continue;
             const int row = r | sy;
             const u8* const tx = &j_.tx[p][static_cast<size_t>(row >> sy) * static_cast<size_t>(j_.stride4)];
+            struct { int x = 0, count = 0, taps = 0, lvl = 0, limit = 0; } run; // edges beside each other that are filtered alike: together
+            const int y = (r * 4) >> sy;
+            const auto filter = [&] {
+                if (run.count) d_.deblock(In(buf, run.x, y), pass ? st : 1, pass ? 1 : st, run.count, run.taps, run.limit, 2 * (run.lvl + 2) + run.limit, run.lvl >> 4, s_.bit_depth);
+                run.count = 0;
+            };
             for (int c = pass ? 0 : 1 << sx; c < h_.mi_cols; c += 1 << sx) {
                 if (c * 4 >= h_.w) break;
-                const int col = c | sx, x = (c * 4) >> sx, y = (r * 4) >> sy, t = tx[col >> sx];
+                const int col = c | sx, x = (c * 4) >> sx, t = tx[col >> sx];
                 const int size = pass ? Tx_Height[t] : Tx_Width[t];
                 if ((pass ? y : x) & (size - 1)) continue;
                 const Block& b = At(row, col);
@@ -120,8 +126,11 @@ private:
                 const int taps = n == 4 ? 4 : p ? 6 : n == 8 ? 8 : 14;
                 const int sh = h_.sharpness > 4 ? 2 : h_.sharpness > 0;
                 const int limit = h_.sharpness ? Clip3(1, 9 - h_.sharpness, lvl >> sh) : std::max(1, lvl >> sh);
-                d_.deblock(In(buf, x, y), pass ? st : 1, pass ? 1 : st, 4, taps, limit, 2 * (lvl + 2) + limit, lvl >> 4, s_.bit_depth);
+                if (!pass || run.count == 8 || run.x + run.count != x || run.taps != taps || run.lvl != lvl) filter();
+                if (!run.count) run = {x, 0, taps, lvl, limit};
+                run.count += 4;
             }
+            filter();
         }
     }
     static int W4x4(int s) { return Num_4x4_Blocks_Wide[s]; }

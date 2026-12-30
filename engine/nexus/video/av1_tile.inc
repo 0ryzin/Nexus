@@ -1513,7 +1513,6 @@ private:
         if (!p) SetTxType(x4, y4, tx, ReadTxType(tx));
         const int type = TxType(p, tx, x4, y4);
         const int cls = type == V_DCT || type == V_ADST || type == V_FLIPADST ? 2 : type == H_DCT || type == H_ADST || type == H_FLIPADST ? 1 : 0; // 0: in both directions
-        const u16* const scan = Scans::Of().own[tx][cls == 2 ? 1 : cls == 1 ? 2 : 0].data();
         const int adj = Adjusted_Tx_Size[tx], bwl = Tx_Width_Log2[adj], width = 1 << bwl, height = Tx_Height[adj];
         const int multi = std::min<int>(Tx_Width_Log2[tx], 5) + std::min<int>(Tx_Height_Log2[tx], 5) - 4, one = cls != 0;
         int pt;
@@ -1533,41 +1532,47 @@ private:
             if (sym_.S(cdf_.eob_extra[size_ctx][uv][pt - 3])) eob += 1 << sh;
             while (sh--) if (sym_.Bool()) eob += 1 << sh;
         }
-        // levels, up to 15 each, with room for the neighbours that contexts look at
+        // Levels, up to 15 each, with room for the neighbours that contexts look at: the level, and above it (in 64s) no more than 3 of it,
+        // so that one sum of three neighbours serves both contexts.
         const int ls = width + 4;
         u8* const lv = levels_;
         std::memset(lv, 0, static_cast<size_t>(ls) * static_cast<size_t>(height + 4));
-        auto* const base = cdf_.base[size_ctx][uv];
-        auto* const br = cdf_.br[std::min(size_ctx, 3)][uv];
-        const auto& off2 = Coeff_Base_Ctx_Offset[tx];
-        int last_row = 0, last_col = 0;
-        for (int c = eob - 1; c >= 0; --c) {
-            const int pos = scan[c], row = pos >> bwl, col = pos & (width - 1);
-            u8* const l = lv + row * ls + col;
-            last_row = std::max(last_row, row);
-            last_col = std::max(last_col, col);
-            int level;
-            if (c == eob - 1) {
-                const int k = !c ? 0 : c <= (height << bwl) / 8 ? 1 : c <= (height << bwl) / 4 ? 2 : 3;
-                level = sym_.S(cdf_.base_eob[size_ctx][uv][k]) + 1;
-            } else {
-                const auto m = [](int v) { return v > 3 ? 3 : v; };
-                int mag = m(l[1]) + m(l[ls]);
-                int k;
-                if (!cls) {
-                    mag += m(l[ls + 1]) + m(l[2]) + m(l[2 * ls]);
-                    k = !pos ? 0 : std::min((mag + 1) >> 1, 4) + off2[std::min(row, 4)][std::min(col, 4)];
-                } else if (cls == 1) { mag += m(l[2]) + m(l[3]) + m(l[4]); k = std::min((mag + 1) >> 1, 4) + 26 + 5 * std::min(col, 2); }
-                else { mag += m(l[2 * ls]) + m(l[3 * ls]) + m(l[4 * ls]); k = std::min((mag + 1) >> 1, 4) + 26 + 5 * std::min(row, 2); }
-                level = sym_.S(base[k]);
+        const Places::One& places = Places::Of().of[tx][cls];
+        const u32* const at = places.at.data();
+        const int last_row = places.rows[static_cast<size_t>(eob - 1)], last_col = places.columns[static_cast<size_t>(eob - 1)];
+        Symbols sym = sym_; // (in registers: what is written below could be its members, for all the compiler knows)
+        {
+            auto* const base = cdf_.base[size_ctx][uv];
+            auto* const br = cdf_.br[std::min(size_ctx, 3)][uv];
+            const auto more = [&](int level, int near, u32 place) { // past 2: steps of up to 3, four times at most
+                u16* const cdf = br[std::min((near + 1) >> 1, 6) + 7 * static_cast<int>(place >> 27)];
+                for (int i = 0; i < 4; ++i) { const int v = sym.Get4(cdf); level += v; if (v < 3) break; }
+                return level;
+            };
+            static constexpr u8 kKept[16] = {0, 65, 130, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207};
+            {
+                const int c = eob - 1, k = !c ? 0 : c <= (height << bwl) / 8 ? 1 : c <= (height << bwl) / 4 ? 2 : 3;
+                int level = sym.S(cdf_.base_eob[size_ctx][uv][k]) + 1;
+                if (level > 2) level = more(level, 0, at[c]); // (nothing is around the last one)
+                lv[at[c] >> 10 & 2047] = kKept[level];
             }
-            if (level > 2) {
-                int mag = l[1] + l[ls] + (!cls ? l[ls + 1] : cls == 1 ? l[2] : l[2 * ls]);
-                mag = std::min((mag + 1) >> 1, 6);
-                const int k = !pos ? mag : (!cls ? row < 2 && col < 2 : cls == 1 ? !col : !row) ? mag + 7 : mag + 14;
-                for (int i = 0; i < 4; ++i) { const int v = sym_.S(br[k]); level += v; if (v < 3) break; }
-            }
-            *l = static_cast<u8>(level);
+            const auto rest = [&]<int kind>(std::integral_constant<int, kind>) {
+                for (int c = eob - 2; c >= 0; --c) {
+                    const u32 place = at[c];
+                    u8* const l = lv + (place >> 10 & 2047);
+                    const int near = l[1] + l[ls] + (kind == 0 ? l[ls + 1] : kind == 1 ? l[2] : l[2 * ls]);
+                    int k;
+                    if (kind == 0 && !c) k = 0;
+                    else {
+                        const int mag = (near >> 6) + (kind == 0 ? (l[2] >> 6) + (l[2 * ls] >> 6) : kind == 1 ? (l[3] >> 6) + (l[4] >> 6) : (l[3 * ls] >> 6) + (l[4 * ls] >> 6));
+                        k = std::min((mag + 1) >> 1, 4) + static_cast<int>(place >> 21 & 63);
+                    }
+                    int level = sym.Get4(base[k]);
+                    if (level > 2) level = more(level, near & 63, place);
+                    *l = kKept[level];
+                }
+            };
+            if (cls == 0) rest(std::integral_constant<int, 0>{}); else if (cls == 1) rest(std::integral_constant<int, 1>{}); else rest(std::integral_constant<int, 2>{});
         }
         int cul = 0, dc_cat = 0;
         const u16* const q = quant_[b_->segment][p];
@@ -1578,21 +1583,21 @@ private:
         u32* const word = tape_->Room(static_cast<size_t>(eob) + 1);
         u32* next = word + 1;
         for (int c = 0; c < eob; ++c) {
-            const int pos = scan[c];
-            u32 level = lv[(pos >> bwl) * ls + (pos & (width - 1))];
+            const int pos = static_cast<int>(at[c] & 1023);
+            u32 level = lv[at[c] >> 10 & 2047] & 63u;
             if (!level) continue;
             int sign;
             if (!c) {
                 int s = 0;
                 for (int i = 0; i < an; ++i) s += ad[i] == 1 ? -1 : ad[i] == 2;
                 for (int i = 0; i < ln; ++i) s += ld[i] == 1 ? -1 : ld[i] == 2;
-                sign = sym_.S(cdf_.dc_sign[uv][s < 0 ? 1 : s > 0 ? 2 : 0]);
-            } else sign = sym_.Bool();
+                sign = sym.S(cdf_.dc_sign[uv][s < 0 ? 1 : s > 0 ? 2 : 0]);
+            } else sign = sym.Bool();
             if (level > 14) {
                 int n = 0;
-                while (!sym_.Bool()) if (++n == 32) Bad("a coefficient without an end");
+                while (!sym.Bool()) if (++n == 32) Bad("a coefficient without an end");
                 u32 v = 1;
-                while (n--) v = v << 1 | static_cast<u32>(sym_.Bool());
+                while (n--) v = v << 1 | static_cast<u32>(sym.Bool());
                 level = v + 14;
             }
             if (!pos) dc_cat = sign ? 1 : 2;
@@ -1603,6 +1608,7 @@ private:
             const int v = static_cast<int>((u64{level} * k & 0xFFFFFF) >> denom);
             *next++ = static_cast<u32>(sign ? -std::min(v, top) : std::min(v, top - 1)) << 10 | static_cast<u32>(pos);
         }
+        sym_ = sym;
         std::memset(al, cul, static_cast<size_t>(w4)); std::memset(ad, dc_cat, static_cast<size_t>(w4));
         std::memset(ll, cul, static_cast<size_t>(h4)); std::memset(ld, dc_cat, static_cast<size_t>(h4));
         *word = static_cast<u32>(next - word - 1) | static_cast<u32>(type) << 11 | static_cast<u32>(last_row + 1) << 15 | static_cast<u32>(last_col + 1) << 21 | (eob == 1 && type == DCT_DCT ? kDcOnly : 0);
