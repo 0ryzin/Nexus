@@ -104,7 +104,8 @@ ShaderSurvey SurveyShaders(const std::string& path, const shader::CacheConfig& c
         if (!count) continue; // (a program of the first Switch: it has no code of the new kind)
         if (count > (size - kFixed - 80) / 16) { ++s.damaged; continue; }
         ++s.programs;
-        if (!compute && stage >= 5) { ++s.reasons[stage == 7 ? "a task program" : stage == 8 ? "a mesh program" : "a program of another kind"]; continue; }
+        const bool task = !compute && stage == 7, mesh = !compute && stage == 8;
+        if (!compute && stage >= 5 && !task && !mesh) { ++s.reasons["a program of another kind"]; continue; }
         guest.assign(compute ? 0 : shader::kAmpereHeader, 0);
         if (!compute) std::memcpy(guest.data(), &d[kFixed], 80);
         guest.insert(guest.end(), &d[kFixed + 80], &d[kFixed + 80] + size_t{count} * 16);
@@ -113,13 +114,14 @@ ShaderSurvey SurveyShaders(const std::string& path, const shader::CacheConfig& c
         face.direct_images = config.direct_images;
         face.compute_local_bytes = compute ? 0x4000 : 0;
         face.compute_shared_bytes = compute ? 0x8000 : 0;
+        if (task || mesh) face.mesh = {mesh ? 256u : 0u, mesh ? 256u : 0u, 3, 32, 4096, 0, {}}; // (what the draw would tell: something that fits)
         std::string why;
         try {
-            why = shader::CompileGraphics(compute ? shader::SpirvStage::Compute : kStages[stage], guest, face, config.denorm).error;
+            why = shader::CompileGraphics(compute ? shader::SpirvStage::Compute : task ? shader::SpirvStage::Task : mesh ? shader::SpirvStage::Mesh : kStages[stage], guest, face, config.denorm).error;
         } catch (const std::exception& e) { why = std::string("the compiler failed: ") + e.what(); }
         if (why.empty()) ++s.translated;
         else if (why.find("jump table") != std::string::npos || why.find("BRX") != std::string::npos) ++s.of_draw;
-        else ++s.reasons[Reason(why)];
+        else ++s.reasons[(task ? "a task program: " : mesh ? "a mesh program: " : "") + Reason(why)];
     }
     return s;
 }
