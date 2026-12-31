@@ -5034,6 +5034,23 @@ int main(int argc, char** argv) {
             CHECK(view.Prepare(as).empty() && view.Find(kAt + 10 * MiB, 4) && view.Find(kAt + 500 * MiB, 4) && view.left_out.empty(), "a budget: all of it, when there is room");
             view.Reset();
         }
+        if (dev->caps().direct_images) { // a computer whose memory runs out: what pictures use stays, however little is left; what nobody asked for lately goes
+            vk::GuestMemoryView v(*dev);
+            v.Pretend(u64{16} << 30, u64{500} << 20);
+            const auto picture = [&](u64 from, u64 to) {
+                bool all = true;
+                for (u64 at = from; at + 2 <= to; at += 16) { v.BeginOperation(); all &= v.Reach(as, kAt + at * MiB, MiB) != 0; }
+                return all;
+            };
+            CHECK(picture(10, 512), "little memory left: the first picture");
+            const u64 built = v.stats().rebuilds;
+            for (int k = 0; k < 20; ++k) CHECK(picture(10, 512), "little memory left: a picture");
+            CHECK(v.stats().rebuilds == built && !v.given_back(), "little memory left: the parts that all pictures use are taken in once (%llu more tables)", (unsigned long long)(v.stats().rebuilds - built));
+            for (int k = 0; k < 12; ++k) { v.PretendLater(std::chrono::seconds(1)); for (int n = 0; n < 8; ++n) CHECK(picture(10, 130), "little memory left: a part of it"); }
+            CHECK(v.given_back() >= 10 && !v.Find(kAt + 400 * MiB, 4) && v.stats().imported_bytes <= 200 * MiB, "little memory left: what nobody uses goes (%llu steps, %llu MiB stay)", (unsigned long long)v.given_back(), (unsigned long long)(v.stats().imported_bytes >> 20));
+            CHECK(picture(10, 512), "little memory left: and comes back");
+            v.Reset();
+        }
     }
     if (dev->busy_ns()) { // the clock: draws and launches by their programs
         const std::string most = dev->BusyMostFor();

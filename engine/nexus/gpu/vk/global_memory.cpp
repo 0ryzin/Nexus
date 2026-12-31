@@ -96,22 +96,28 @@ bool GuestMemoryView::Find(u64 gpu_addr, u64 size, VkBuffer& buffer, VkDeviceSiz
 }
 
 void GuestMemoryView::Measure() {
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = Now();
     if (fixed_ || (budget_ && now - measured_ < std::chrono::milliseconds(500))) return;
     measured_ = now;
+    when_.emplace_back(now, op_);
+    while (when_.size() > 128) when_.pop_front();
     constexpr u64 GiB = u64{1} << 30;
-    const u64 installed = HostStats::Installed(), left = HostStats::Free();
-    most_ = installed ? std::clamp<u64>(installed / 5, GiB, 6 * GiB) : 2 * GiB;
-    // little left: half of it, very little: an eighth; and back only when there is clearly more again
-    u64 now_is = most_;
-    if (installed && left) {
-        const u64 little = std::min<u64>(installed / 10, 2 * GiB), least = little / 2;
-        if (left < least || (budget_ && budget_ < most_ / 4 && left < little)) now_is = most_ / 8;
-        else if (left < little || (budget_ && budget_ < most_ && left < 2 * little)) now_is = most_ / 2;
+    const u64 installed = pretend_.first ? pretend_.first : HostStats::Installed(), left = pretend_.first ? pretend_.second : HostStats::Free();
+    budget_ = installed ? std::clamp<u64>(installed / 8 * 3, GiB, 12 * GiB) : 2 * GiB;
+    const u64 little = std::min<u64>(installed / 10, 2 * GiB);
+    const bool is_short = installed && left && left < little;
+    takes_all_ = is_short ? 0 : std::min(budget_, installed ? std::clamp<u64>(installed / 5, GiB, 6 * GiB) : 2 * GiB);
+    stays_ = !is_short ? std::chrono::milliseconds(0) : left < little / 2 ? std::chrono::milliseconds(4000) : std::chrono::milliseconds(15000);
+    if (stays_.count()) { // (what is too old goes now)
+        const u64 since = Since(stays_);
+        if (std::any_of(wanted_.begin(), wanted_.end(), [since](const auto& w) { return w.second < since; })) changed_ = true;
     }
-    if (now_is == budget_) return;
-    if (budget_ && now_is < budget_) changed_ = true; // (what is too much goes now)
-    budget_ = now_is;
+}
+u64 GuestMemoryView::Since(std::chrono::milliseconds ago) const {
+    const auto from = Now() - ago;
+    u64 op = 0;
+    for (const auto& [at, first] : when_) if (at <= from) op = first; else break;
+    return op;
 }
 void GuestMemoryView::Touch(u64 gpu_addr, u64 size) {
     const u64 first = gpu_addr >> kStep, last = (gpu_addr + size - 1) >> kStep;
@@ -269,7 +275,7 @@ std::string GuestMemoryView::BuildTable(AddressSpace& as) {
     if (all_) {
         u64 mapped = 0;
         for (const auto& [at, m] : as.mappings()) if (!m.memory->Registers()) mapped += m.size;
-        took_all_ = mapped <= budget_ || !caps.direct_images; // (more than that: what is asked for, and what programs miss)
+        took_all_ = mapped <= (fixed_ ? budget_ : takes_all_) || !caps.direct_images; // (more than that: what is asked for, and what programs miss)
     }
     for (const auto& [gpu_base, m] : as.mappings()) {
         // the generation is read before the runs: a change while they are read rebuilds next time
@@ -301,7 +307,10 @@ std::string GuestMemoryView::BuildTable(AddressSpace& as) {
     if (!took_all_) { // more than the budget: the steps that were not asked for the longest go, a quarter more than they must
         u64 bytes = 0;
         for (const Part& p : parts) bytes += p.size;
-        if (bytes > budget_) {
+        // (never what was asked for in the last two seconds: it would be asked for again, picture after picture)
+        const u64 old = stays_.count() ? Since(stays_) : 0, recent = fixed_ ? op_ : Since(std::chrono::milliseconds(2000));
+        const bool aged = old && std::any_of(wanted_.begin(), wanted_.end(), [old](const auto& w) { return w.second < old; });
+        if (bytes > budget_ || aged) {
             std::unordered_map<u64, u64> of; // bytes of each step
             for (const Part& p : parts)
                 for (u64 at = p.guest; at < p.guest + p.size;) {
@@ -310,10 +319,11 @@ std::string GuestMemoryView::BuildTable(AddressSpace& as) {
                     at = to;
                 }
             std::vector<std::pair<u64, u64>> age; // (last asked for, step)
-            for (const auto& [step, op] : wanted_) if (op != op_) age.emplace_back(op, step);
+            for (const auto& [step, op] : wanted_) if (op != op_ && (fixed_ || op < std::max(recent, old))) age.emplace_back(op, step);
             std::sort(age.begin(), age.end());
+            const bool over = bytes > budget_;
             for (const auto& [op, step] : age) {
-                if (bytes <= budget_ / 4 * 3) break;
+                if (over ? bytes <= budget_ / 4 * 3 && op >= old : op >= old) break;
                 bytes -= std::min(bytes, of[step]);
                 wanted_.erase(step);
                 ++given_back_;

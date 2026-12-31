@@ -17,6 +17,7 @@
 #pragma once
 
 #include <chrono>
+#include <deque>
 #include <map>
 #include <memory>
 #include <set>
@@ -53,9 +54,14 @@ public:
     void WantAll(u64 program) { if (!all_) { all_ = changed_ = true; all_for_ = program; } }
     // How much may be taken in. What is taken in cannot be moved to the disk by the system, and takes room even where the game never
     // used it: a program that writes anywhere had all of a Switch 2 game's 7 GB taken in, and a computer with 16 GB stood still.
-    // What was not asked for the longest goes first. The budget is a part of the computer's memory, and less when that runs out.
+    // What was not asked for the longest goes first. The budget is a part of the computer's memory; when that runs out, what was not asked
+    // for in the last seconds goes as well, but never what the pictures now being made use. (Ocarina of Time's world uses more than what was
+    // left of the budget then, 400 MB: its parts were given back and taken in again 30 to 79 times in each picture, for 2 to 5 seconds.)
     u64 budget() const { return budget_; }
-    void SetBudget(u64 bytes) { budget_ = most_ = bytes; fixed_ = true; changed_ = true; }
+    void SetBudget(u64 bytes) { budget_ = bytes; fixed_ = true; changed_ = true; }
+    // Tests: as if the computer had this much memory, and this much of it left (0: as it is).
+    void Pretend(u64 installed, u64 left) { pretend_ = {installed, left}; measured_ = {}; }
+    void PretendLater(std::chrono::seconds s) { later_ += s; measured_ = {}; }
     u64 given_back() const { return given_back_; } // steps that went for others
     // Find, after asking for it.
     u64 Reach(AddressSpace& as, u64 gpu_addr, u64 size);
@@ -100,9 +106,15 @@ private:
     static constexpr u32 kStep = 25; // log2 of the steps
     std::unordered_map<u64, u64> wanted_; // GPU addresses >> kStep, of as_ -> the operation that last asked for it
     void Touch(u64 gpu_addr, u64 size);
-    void Measure();                  // the budget, by the memory that the computer has left
+    void Measure();                  // the budget, and how long a part stays that nobody asks for, by the memory that the computer has left
+    std::chrono::steady_clock::time_point Now() const { return std::chrono::steady_clock::now() + later_; }
+    std::pair<u64, u64> pretend_{};
+    std::chrono::seconds later_{0};
+    std::deque<std::pair<std::chrono::steady_clock::time_point, u64>> when_; // which operation it was then
+    u64 Since(std::chrono::milliseconds ago) const;                          // the first operation of the last `ago`
+    std::chrono::milliseconds stays_{0};                                     // 0: until the budget is full
     u64 op_ = 1, touched_ = ~u64{0}, touched_op_ = 0;
-    u64 budget_ = 0, most_ = 0, given_back_ = 0;
+    u64 budget_ = 0, takes_all_ = 0, given_back_ = 0; // `takes_all_`: up to this much everything is taken in when a program can reach anything
     bool fixed_ = false, took_all_ = false;
     std::chrono::steady_clock::time_point measured_{};
     std::vector<Import> leaving_;    // not used any more; the operation that goes on can still name them
