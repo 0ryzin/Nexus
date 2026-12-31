@@ -2783,6 +2783,8 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
         res.textures = static_cast<u32>(sh.textures.size() - sh.iface.texture_absent.size());
         if (std::string e = CheckStageResources("compute program", res, caps.limits); !e.empty()) return "renderer: " + e;
     }
+    const auto needed = [&](const char* w) { why_counts = w; return std::string(kNotIndirect); };
+    if (c.indirect && !caps.indirect) return needed("the device cannot take it");
     if (!c.grid[0] || !c.grid[1] || !c.grid[2]) { ++dispatches_; return {}; } // an empty grid: nothing runs
     const std::vector<DispatchPart> parts = SplitGrid(c.grid, caps.limits.workgroup_count);
     if (parts.empty()) return "renderer: the device reports a maxComputeWorkGroupCount of 0";
@@ -2838,6 +2840,9 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
     }
     if (std::string e = gw.Create(as); !e.empty()) return fail(e);
     if (gw.in_place() && !view_.left_out.empty()) notices.push_back(view_.left_out);
+    VkBuffer grid_buffer = VK_NULL_HANDLE;
+    VkDeviceSize grid_offset = 0;
+    if (c.indirect && (!ReadDirectly(as, c.indirect, 12, grid_buffer, grid_offset) || grid_offset % 4)) { cleanup(); return needed("it is not in one piece for the card"); }
     if (!sh.global_hints.empty()) FillHints(sh, gw, images.words);
     if (sh.uses_pool) if (std::string e = PreparePool(as, c.regs, c.sampler_via_header ? 1 : 0); !e.empty()) return fail(e);
     if (std::string e = texset.Create(as, samplers_); !e.empty()) return fail(e);
@@ -2878,7 +2883,8 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
         if (sh.uses_pool) { const VkDescriptorSet pool = pool_->set(); f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.layout, 1, 1, &pool, 0, nullptr); }
         dev_.Mark(cmd, {true, {c.program_address, 0}, {c.grid[0], c.grid[1], c.grid[2]}, c.shader->cache_key});
         for (const DispatchPart& d : parts) {
-            if (parts.size() == 1) f.vkCmdDispatch(cmd, d.count[0], d.count[1], d.count[2]);
+            if (c.indirect) f.vkCmdDispatchIndirect(cmd, grid_buffer, grid_offset);
+            else if (parts.size() == 1) f.vkCmdDispatch(cmd, d.count[0], d.count[1], d.count[2]);
             else f.vkCmdDispatchBase(cmd, d.base[0], d.base[1], d.base[2], d.count[0], d.count[1], d.count[2]);
         }
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};

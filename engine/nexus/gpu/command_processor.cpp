@@ -261,9 +261,16 @@ Exec Gpu::RunChannel(Channel& ch, std::string& gap, bool& progress) {
         while (p.left) {
             if (threaded() && (Lock().Wanted() || interrupt_.load(std::memory_order_relaxed)) && !Yield()) { gap.clear(); return Exec::Blocked; } // (nothing is under way)
             // A draw's counts that the card's own programs make, as the last parameters of a macro: perhaps nobody here needs to know them.
-            if (p.count && p.left == p.count && p.left <= 5 && !p.words && p.method * 4 >= 0x3800 && renderer && ch.subchannels[p.subchannel] && renderer->OnTheCard(c.as, p.addr, u64{p.left} * 4)) {
+            if (p.count && p.left == p.count && p.left <= 5 && !p.words && renderer && ch.subchannels[p.subchannel] && renderer->OnTheCard(c.as, p.addr, u64{p.left} * 4)) {
                 Exec r = Exec::Done;
-                if (ch.subchannels[p.subchannel]->TakeFromCard(p.method * 4, p.addr, p.left, c, r)) {
+                Engine& engine = *ch.subchannels[p.subchannel];
+                const bool taken = p.method * 4 >= 0x3800 ? engine.TakeFromCard(p.method * 4, p.addr, p.left, c, r) : p.method * 4 == 0x1B4 && engine.TakeInline(p.addr, p.left, c, r);
+                if (!taken && p.method * 4 < 0x3800) {
+                    char b[160];
+                    std::snprintf(b, sizeof b, "%u words of commands that a program of the graphics card makes are read by the processor, which waits for them: method 0x%x of class 0x%x", p.left, p.method * 4, engine.Class());
+                    TellOnce(b);
+                }
+                if (taken) {
                     if (r == Exec::Stop) return stop(c.stop);
                     if (r == Exec::Blocked) return Exec::Blocked;
                     ch.methods_executed += p.left;

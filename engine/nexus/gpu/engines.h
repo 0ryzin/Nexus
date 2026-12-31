@@ -52,6 +52,8 @@ public:
     // The last `words` parameters of the macro called with `method` are at `address`, where the graphics card has just put them or
     // still will: false, they must be read (for which the processor waits). True: done without (`r` says how).
     virtual bool TakeFromCard(u32 method, u64 address, u32 words, Ctx& ctx, Exec& r) { (void)method; (void)address; (void)words; (void)ctx; (void)r; return false; }
+    // The same for all the data of an inline-to-memory transfer.
+    virtual bool TakeInline(u64 address, u32 words, Ctx& ctx, Exec& r) { (void)address; (void)words; (void)ctx; (void)r; return false; }
     u32 Reg(u32 method) const { return method / 4 < regs_.size() ? regs_[method / 4] : 0; }
 
 protected:
@@ -66,6 +68,8 @@ public:
     // Returns true if `method` belongs to the inline-to-memory block (handled here).
     bool Handles(u32 method) const { return method >= 0x180 && method <= 0x1B4; }
     Exec Write(u32 method, u32 value, const std::array<u32, 0x1000>& regs, Ctx& ctx);
+    // All of the transfer that has begun is where the graphics card writes it: it copies it itself.
+    bool Take(u64 address, u32 words, const std::array<u32, 0x1000>& regs, Ctx& ctx, Exec& r);
 
 private:
     Exec Flush(const std::array<u32, 0x1000>& regs, Ctx& ctx);

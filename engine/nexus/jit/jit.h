@@ -114,6 +114,10 @@ private:
     std::atomic<CodeAhead*> ahead_{nullptr};
     std::unordered_map<u64, std::unique_ptr<Link>> links_; // by target; they stay
     std::unordered_map<u64, Page> pages_;
+    // Where code may have been read from, by the low bits of a page's number: most writes that come to Changed (the first to each page
+    // since it was last watched or mapped) go to pages without any, and need no lock. Set before the code is read (Find), never cleared.
+    std::vector<std::atomic<u8>> may_have_ = std::vector<std::atomic<u8>>(size_t{1} << 16);
+    Page& PageAt(u64 p) { may_have_[p & 0xFFFF].store(1, std::memory_order_seq_cst); return pages_[p]; }
     std::atomic<u64> restarts_{1};
 };
 

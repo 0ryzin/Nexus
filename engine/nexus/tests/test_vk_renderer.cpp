@@ -2113,6 +2113,82 @@ int main(int argc, char** argv) {
         }
     }
 
+    { // 21a3: a launch whose grid a program of the graphics card has just written: three words that come with the commands from where it put
+        // them, into the launch's description (32, 16 and 16 bits). Not read here (InlineToMemory::Take, Compute::Launch), and as many groups.
+        using shader_programs::Ldc;
+        using shader_programs::Top;
+        auto R = [](u32 top, u32 rd, u32 ra, u32 rb) { return Top(top) | rd | (u64{ra} << 8) | (u64{rb} << 20) | (u64{7} << 16); };
+        auto mem = [](u32 top, u32 r, u32 ra) { return Top(top) | r | (u64{ra} << 8) | (u64{7} << 16) | (u64{1} << 45); };
+        auto s2r = [](u32 rd, u32 sr) { return Top(0xf0c8) | rd | (u64{sr} << 20) | (u64{7} << 16); };
+        shader_asm::Asm a, b; // (a) word n of c0[0x10] = word n of c0[0], n = tid.x; (b) word x + 8 y + 64 z of c0[0x10] = 7, for its group (x, y, z)
+        a.Emit(s2r(0, 0x21)); a.Emit(R(0x5c18, 2, 0, 0xFF) | (u64{2} << 39));
+        a.Emit(Ldc(4, 0, 0)); a.Emit(Ldc(5, 0, 4)); a.Emit(Ldc(6, 0, 0x10)); a.Emit(Ldc(7, 0, 0x14));
+        a.Emit(R(0x5c10, 4, 4, 2)); a.Emit(R(0x5c10, 6, 6, 2)); a.Emit(mem(0xeed4, 9, 4)); a.Emit(mem(0xeedc, 9, 6)); a.Exit();
+        b.Emit(s2r(0, 0x25)); b.Emit(s2r(1, 0x26)); b.Emit(s2r(2, 0x27));
+        b.Emit(R(0x5c18, 0, 1, 0) | (u64{3} << 39)); b.Emit(R(0x5c18, 0, 2, 0) | (u64{6} << 39)); b.Emit(R(0x5c18, 3, 0, 0xFF) | (u64{2} << 39));
+        b.Emit(Ldc(6, 0, 0x10)); b.Emit(Ldc(7, 0, 0x14)); b.Emit(R(0x5c10, 6, 6, 3)); b.Mov32i(9, 7); b.Emit(mem(0xeedc, 9, 6)); b.Exit();
+        const auto wa = a.Finish(), wb = b.Finish();
+        constexpr u64 kFrom = kGpu + 0x20000, kCounts = kGpu + 0x30000, kOut = kGpu + 0x48000, kQmd = kGpu + 0xF9000;
+        for (const bool two : {false, true}) // the 16-bit ones as four bytes each, or as two
+            for (const bool twice : {false, true}) { // another launch after it with a grid from the commands: the old one is forgotten
+                Rig r(&renderer);
+                r.Put(kRegion, wa.data(), wa.size() * 8);
+                r.Put(kRegion + 0x800, wb.data(), wb.size() * 8);
+                const u32 grid[3] = {5, 3, 2};
+                r.Put(kFrom, grid, sizeof grid);
+                r.Put(kOut, std::vector<u8>(0x1000, 0).data(), 0x1000);
+                const auto describe = [&](u64 at, u32 program, u32 x, u32 y, u32 z, u32 threads, u64 to) {
+                    const u32 c[9] = {u32(kFrom), u32(kFrom >> 32), 0x1000, 0, u32(to), u32(to >> 32), 0x10000, 0, 0};
+                    r.Put(at + 0x100, c, sizeof c);
+                    std::vector<u32> qmd(64);
+                    auto set = [&qmd](u32 hi, u32 lo, u32 v) { for (u32 k = lo; k <= hi; ++k) { const u32 bit = (v >> (k - lo)) & 1u; qmd[k / 32] = (qmd[k / 32] & ~(1u << (k % 32))) | (bit << (k % 32)); } };
+                    set(583, 580, 1); set(579, 576, 7); set(287, 256, program); set(415, 384, x); set(431, 416, y); set(447, 432, z);
+                    set(607, 592, threads); set(623, 608, 1); set(639, 624, 1);
+                    set(640, 640, 1); set(959, 928, u32(at + 0x100)); set(967, 960, u32((at + 0x100) >> 32)); set(991, 975, 0x100);
+                    return qmd;
+                };
+                const auto first = describe(kQmd, 0, 1, 1, 1, 3, kCounts), second = describe(kQmd + 0x200, 0x800, 99, 98, 97, 1, kOut);
+                r.Put(kQmd, first.data(), 256);
+                r.Put(kQmd + 0x200, second.data(), 256);
+                const u64 waits = renderer.waits().read, taken = renderer.counts_on_card;
+                r.IncSub(1, 0x000, {0xB1C0});
+                r.IncSub(1, 0x1608, {u32(kRegion >> 32), u32(kRegion)});
+                r.IncSub(1, 0x02B4, {u32(kQmd >> 8)}); r.IncSub(1, 0x02BC, {3});
+                std::vector<GpfifoEntry> v;
+                auto part = [&](u64 address, u64 n) { GpfifoEntry e; e.raw = (address & 0xFFFFFFFC) | (((address >> 32) & 0xFF) << 32) | (n << 42); v.push_back(e); };
+                for (u32 k = 0; k < 3; ++k) {
+                    const u64 to = kQmd + 0x200 + (k == 0 ? 48 : k == 1 ? 52 : 54);
+                    r.IncSub(1, 0x0180, {two && k ? 2u : 4u, 1, u32(to >> 32), u32(to)});
+                    r.IncSub(1, 0x01B0, {1});
+                    r.W((1u << 29) | (1u << 16) | (1u << 13) | (0x1B4 / 4)); // (its one word is the next list)
+                    part(r.pb_start, (r.pb - r.pb_start) / 4);
+                    part(kCounts + 4 * k, 1);
+                    r.pb_start = r.pb;
+                }
+                r.IncSub(1, 0x02B4, {u32((kQmd + 0x200) >> 8)}); r.IncSub(1, 0x02BC, {3});
+                if (twice) { // the same description, with a grid of the commands' own
+                    r.IncSub(1, 0x0180, {8, 1, u32((kQmd + 0x230) >> 32), u32(kQmd + 0x230)});
+                    r.IncSub(1, 0x01B0, {1});
+                    r.IncSub(1, 0x01B4, {8}); r.IncSub(1, 0x01B4, {1u | 1u << 16});
+                    r.IncSub(1, 0x02B4, {u32((kQmd + 0x200) >> 8)}); r.IncSub(1, 0x02BC, {3});
+                }
+                part(r.pb_start, (r.pb - r.pb_start) / 4);
+                r.pb_start = r.pb;
+                gap.clear();
+                CHECK(r.gpu.Submit(r.ch, v, false, gap) && r.gpu.Run(gap) && gap.empty(), "a grid on the card: %s", gap.c_str());
+                const u64 waited = renderer.waits().read - waits;
+                if (dev->caps().indirect && dev->caps().host_import && dev->caps().direct_images && !Rig::Swapped()) {
+                    CHECK(renderer.counts_on_card == taken + 1, "a grid on the card (%d, %d): read here", two, twice);
+                    CHECK(twice || !waited, "a grid on the card (%d, %d): %llu waits", two, twice, (unsigned long long)waited);
+                }
+                std::vector<u32> out(0x400);
+                r.Get(kOut, out.data(), out.size() * 4);
+                int bad = 0;
+                for (u32 k = 0; k < out.size(); ++k) bad += (out[k] == 7) != ((k % 8 < 5 && k / 8 % 8 < 3 && k / 64 < 2) || (twice && k < 8));
+                CHECK(!bad, "a grid on the card%s%s: %d groups differ", two ? ", in halves" : "", twice ? ", and another" : "", bad);
+            }
+    }
+
     { // 21b: buffers that programs reach by pointers with sizes: large ones are kept in the graphics card's memory (VulkanRenderer::
       // ChooseBuffers), small ones and unknown ones are used in place. Random launches over parts of three buffers, writes by the
       // processor and by the copy engine between them, everything compared with what a plain model says.

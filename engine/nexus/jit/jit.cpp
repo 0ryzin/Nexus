@@ -146,7 +146,7 @@ const void* SharedCode::Find(unsigned who, u64 key, u64 first, u64 last, u32 ver
     std::lock_guard<std::mutex> g(lock_);
     if (!old_.empty()) FreeOld();
     for (u64 p = first; p <= last; ++p) {
-        Page& page = pages_[p];
+        Page& page = PageAt(p);
         if (who < 32) page.who |= 1u << who;
         version[p - first] = page.version;
     }
@@ -219,6 +219,12 @@ void SharedCode::FreeOld() {
 
 void SharedCode::Changed(u64 addr, u64 size) {
     if (!size) return;
+    if (const u64 first = addr >> 12, last = (addr + size - 1) >> 12; last - first < 16) {
+        std::atomic_thread_fence(std::memory_order_seq_cst); // (what was written is there for who reads code after this)
+        bool may = false;
+        for (u64 p = first; p <= last; ++p) may |= may_have_[p & 0xFFFF].load(std::memory_order_seq_cst) != 0;
+        if (!may) return;
+    }
     bool any = false;
     {
         std::lock_guard<std::mutex> g(lock_);

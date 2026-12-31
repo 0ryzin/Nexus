@@ -382,6 +382,28 @@ public:
         std::lock_guard<std::mutex> g(told_lock_);
         if (on_unknown && told_once_.size() < 256 && told_once_.insert(what).second) on_unknown(what);
     }
+    // What the graphics card itself brought to a place with the commands (InlineToMemory::Take): `from`, where its programs made it; 0: something
+    // else is there now. And a launch's grid, when all three numbers came so, from three words after each other: where these are.
+    void PutThere(u64 at, u64 size, u64 from) {
+        std::erase_if(put_, [&](Put& p) {
+            if (p.at >= at + size || at >= p.at + p.size) return false;
+            if (p.at >= at) return true;
+            p.size = at - p.at; // (its first bytes stay)
+            return false;
+        });
+        if (!from) return;
+        if (put_.size() >= 48) put_.erase(put_.begin());
+        put_.push_back({at, size, from});
+    }
+    u64 GridFromCard(u64 at) const {
+        u64 from[3] = {};
+        for (const Put& p : put_) {
+            if (p.at == at && p.size == 4) from[0] = p.from;
+            if (p.at == at + 4 && (p.size == 4 || p.size == 2)) from[1] = p.from;
+            if (p.at == at + 6 && (p.size == 4 || p.size == 2)) from[2] = p.from;
+        }
+        return from[0] && !(from[0] & 3) && from[1] == from[0] + 4 && from[2] == from[0] + 8 ? from[0] : 0;
+    }
     bool LeaveOut(const std::string& what) { return on_refusal && what.find("VK_ERROR") == std::string::npos && on_refusal(what); } // (a driver that failed is no gap)
     // GPU time in nanoseconds (semaphore timestamps); set by the host.
     std::function<u64()> clock_ns;
@@ -430,6 +452,8 @@ private:
     bool stop_ = false, idle_ = true, again_ = false;
     std::mutex told_lock_;
     std::set<std::string> told_once_;
+    struct Put { u64 at, size, from; };
+    std::vector<Put> put_; // (the thread that runs the engines)
     std::string gap_;                     // why a channel stopped, until somebody is told
     bool Told(std::string& gap) { if (gap_.empty()) return false; gap = std::move(gap_); gap_.clear(); return true; }
     std::atomic<int> interrupt_{0};       // somebody waits for the thread to leave the channels alone

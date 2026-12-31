@@ -178,7 +178,7 @@ template <auto member> VKAPI_ATTR void VKAPI_CALL Feedback(VkCommandBuffer c, ui
 
 Recorder::Recorder(Functions& f, CommandExtensions& x, VkQueue queue, std::mutex& queue_lock) : real_(f), more_(x), queue_(queue), queue_lock_(queue_lock), ring_(new u64[kWords]) {
 #define P(name) f.name = Plain<&Functions::name, PFN_##name>::Write;
-    P(vkCmdEndRenderPass) P(vkCmdBindPipeline) P(vkCmdBindIndexBuffer) P(vkCmdDraw) P(vkCmdDrawIndexed) P(vkCmdDrawIndirect) P(vkCmdDrawIndexedIndirect) P(vkCmdDispatch) P(vkCmdDispatchBase)
+    P(vkCmdEndRenderPass) P(vkCmdBindPipeline) P(vkCmdBindIndexBuffer) P(vkCmdDraw) P(vkCmdDrawIndexed) P(vkCmdDrawIndirect) P(vkCmdDrawIndexedIndirect) P(vkCmdDispatch) P(vkCmdDispatchIndirect) P(vkCmdDispatchBase)
     P(vkCmdResetQueryPool) P(vkCmdWriteTimestamp) P(vkCmdBeginQuery) P(vkCmdEndQuery) P(vkCmdSetDepthBias) P(vkCmdSetLineWidth) P(vkCmdSetStencilCompareMask) P(vkCmdSetStencilWriteMask)
     P(vkCmdSetStencilReference) P(vkCmdSetDepthBounds) P(vkCmdFillBuffer)
 #undef P

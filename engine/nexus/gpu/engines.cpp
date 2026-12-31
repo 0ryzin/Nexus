@@ -242,12 +242,23 @@ Exec InlineToMemory::Write(u32 method, u32 value, const std::array<u32, 0x1000>&
     return Exec::Done; // the parameter methods are recorded by the caller
 }
 
+bool InlineToMemory::Take(u64 address, u32 words, const std::array<u32, 0x1000>& regs, Ctx& c, Exec& r) {
+    const u32 launch = regs[0x1B0 / 4];
+    const u64 dst = (u64{regs[0x188 / 4] & 0xFF} << 32) | regs[0x18C / 4], n = expected_;
+    if (!active_ || !data_.empty() || n > u64{words} * 4 || n + 4 <= u64{words} * 4 || !Bits(launch, 0, 0) || regs[0x184 / 4] != 1 || !c.gpu.renderer || !c.gpu.renderer->CopyBytes(address, dst, n, c.as)) return false;
+    active_ = false;
+    c.gpu.PutThere(dst, n, address);
+    r = Finish(regs, c);
+    return true;
+}
+
 Exec InlineToMemory::Flush(const std::array<u32, 0x1000>& regs, Ctx& c) {
     active_ = false;
     auto R = [&](u32 m) { return regs[m / 4]; };
     const u32 launch = R(0x1B0);
     const u32 line = R(0x180), lines = R(0x184);
     const u64 dst = (u64{R(0x188) & 0xFF} << 32) | R(0x18C);
+    c.gpu.PutThere(dst, u64{line} * lines, 0);
     std::string why;
     RectCopy r;
     r.dst.address = dst;
@@ -1063,6 +1074,7 @@ private:
         if (address) for (u32 k = 0; k < st.cbufs.size(); ++k) if (const ConstantBufferBinding& b = st.cbufs[k]; b.valid && address >= b.address && address - b.address < std::min(b.size, 0x10000u)) return k << 16 | static_cast<u32>(address - b.address);
         return ~0u;
     }
+    bool TakeInline(u64 address, u32 words, Ctx& c, Exec& r) override { return i2m_.Take(address, words, regs_, c, r); }
     bool TakeFromCard(u32 m, u64 address, u32 words, Ctx& c, Exec& r) override {
         const u32 j = (m - 0x3800) / 8;
         if (ampere_ || !(m & 4) || !pending_ || pending_macro_ != j || (words != 4 && words != 5) || (address & 3) || !c.gpu.renderer) return false;
@@ -1539,6 +1551,7 @@ private:
 class InlineToMemoryClass final : public Engine {
 public:
     u32 Class() const override { return 0xA140; }
+    bool TakeInline(u64 address, u32 words, Ctx& c, Exec& r) override { return i2m_.Take(address, words, regs_, c, r); }
     Exec Write(u32 m, u32 v, Ctx& c) override {
         if (m / 4 >= regs_.size()) return c.Gap("GPU channel error: inline-to-memory method " + Hex(m));
         regs_[m / 4] = v;
@@ -1558,6 +1571,7 @@ class Compute final : public Engine {
 public:
     explicit Compute(bool ampere = false) : ampere_(ampere) { regs_[0x1558 / 4] = 1; } // rendering (launches) enabled
     u32 Class() const override { return ampere_ ? 0xC7C0 : 0xB1C0; }
+    bool TakeInline(u64 address, u32 words, Ctx& c, Exec& r) override { return i2m_.Take(address, words, regs_, c, r); }
     Exec EndOfSegment(Ctx& c) override { return FlushMacro(c); }
     Exec Write(u32 m, u32 v, Ctx& c) override {
         if (Exec r; MacroCall(m, v, c, r)) return r;
@@ -1762,7 +1776,10 @@ private:
             call.shader = c.gpu.shader_cache->Get(shader::SpirvStage::Compute, code->code, iface, code->hash);
             if (!call.shader->Ok()) return refused();
         }
-        if (std::string e = Told(c.gpu, c.gpu.renderer->Dispatch(call, c.as)); !e.empty()) return c.Gap("compute launch: " + e);
+        std::string e = c.gpu.renderer->Dispatch(call, c.as);
+        if (call.indirect && e == Renderer::kNotIndirect) { grid_refused_ = true; c.gpu.renderer->notices.clear(); return Exec::Done; }
+        if (e = Told(c.gpu, std::move(e)); !e.empty()) return c.Gap("compute launch: " + e);
+        if (call.indirect) return Exec::Done;
         NoteWritten(call, iface, c);
         return Exec::Done;
     }
@@ -1774,7 +1791,12 @@ private:
         NeedShaderCache(c.gpu);
         const u64 qmd_addr = u64{regs_[0x02B4 / 4]} << 8;
         u32 q[64];
-        if (const AddressSpace::Reading what(c.as, "the description of a launch"); !c.as.Read(qmd_addr, q, sizeof q)) return c.Gap("GPU channel error: QMD at unmapped GPU address " + Hex(qmd_addr));
+        // Its grid (bytes 48 to 53: 32, 16 and 16 bits) can come from a program of the graphics card, one word for each: then the rest is read,
+        // and the card reads the grid where the program put it.
+        const u64 counts = c.gpu.renderer->OnTheCard(c.as, qmd_addr + 48, 10) ? c.gpu.GridFromCard(qmd_addr + 48) : 0;
+        const AddressSpace::Reading what(c.as, "the description of a launch");
+        if (counts) std::memset(q, 0, sizeof q);
+        if (counts ? !c.as.Read(qmd_addr, q, 48) || !c.as.Read(qmd_addr + 64, q + 16, sizeof q - 64) : !c.as.Read(qmd_addr, q, sizeof q)) return c.Gap("GPU channel error: QMD at unmapped GPU address " + Hex(qmd_addr));
         auto F = [&q](u32 hi, u32 lo) { return DescriptorBits(q, hi, lo); };
         const u32 major = F(583, 580), minor = F(579, 576);
         if (major != 1 || minor != 7) return c.Gap("compute launch: QMD version " + std::to_string(major) + "." + std::to_string(minor) + " (01_07 is supported)");
@@ -1798,7 +1820,26 @@ private:
         call.grid[0] = F(415, 384);
         call.grid[1] = F(431, 416);
         call.grid[2] = F(447, 432);
-        if (const Exec e = Start(program, call, iface, c); e != Exec::Done) return e;
+        const ComputeCall as_it_is = counts ? call : ComputeCall{};
+        const shader::StageInterface its = counts ? iface : shader::StageInterface{};
+        if (counts) {
+            call.grid[0] = call.grid[1] = call.grid[2] = 1;
+            call.indirect = counts;
+            grid_refused_ = false;
+        }
+        Exec e = Start(program, call, iface, c);
+        if (counts && e == Exec::Done) {
+            if (grid_refused_) { // the renderer needs it: read, for which the processor waits
+                ++c.gpu.renderer->counts_read;
+                c.gpu.TellOnce(std::string("a launch's grid, which a program of the graphics card makes, is read by the processor, which waits for it: the renderer needs it: ") + c.gpu.renderer->why_counts);
+                call = as_it_is;
+                iface = its;
+                if (!c.as.Read(qmd_addr + 48, q + 12, 16)) return c.Gap("GPU channel error: QMD at unmapped GPU address " + Hex(qmd_addr));
+                call.grid[0] = F(415, 384); call.grid[1] = F(431, 416); call.grid[2] = F(447, 432);
+                e = Start(program, call, iface, c);
+            } else ++c.gpu.renderer->counts_on_card;
+        }
+        if (e != Exec::Done) return e;
         // semaphore releases 0 and 1 (SEMAPHORE_RELEASE_ENABLE0/1)
         const struct { u32 enable, lo_hi, lo_lo, up_hi, up_lo, pay_hi, pay_lo, red, size; } rel[2] = {
             {202, 767, 736, 775, 768, 831, 800, 794, 799}, {203, 863, 832, 871, 864, 927, 896, 890, 895}};
@@ -1815,6 +1856,7 @@ private:
 
     InlineToMemory i2m_;
     std::map<u64, std::string> sizes_; // of refused programs
+    bool grid_refused_ = false;
 };
 
 // ---------------- FERMI_TWOD_A (0x902D) ----------------
