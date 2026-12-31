@@ -1259,6 +1259,8 @@ guard is now 20 thousand million with a host thread per core; the test's time li
    Still waited for: programs that use guest memory in place, reports of counters, pictures the guest reads. `NEXUS_VK_OVERLAP=0` is the old way.
 3. **Tested:** all renderer, residency and presentation tests; the same pictures and checksums from `gpu_bench` both ways; software Vulkan only.
 
+- **A thread could look at a list that was gone when NEXUS ended** (31 Dec 2026; `ipc_vs_libnx` in the memory-checker run). The list of named threads was a static made after the engine's objects, so it was freed before their threads ended. It is never
+  freed now (`common/named_thread.h`). To recognise it: a fault in `NamedThread::~NamedThread` while the program closes.
 - **What test build 33 showed** (30 Dec 2026, 23:45), and what was changed for test build 34. None of it has been tried with the games since.
   *Ocarina of Time:* black for 5 to 10 s, the menu at 40 to 60 with a film that stutters, loading at 52 to 60, then the world's sound for the first time, **still no picture, 0 to 4 a second.** The pipelines of build 32 are quick now (4.2 s in all).
   (1) **The world's pictures took 1.8 to 5 s: the tables of memory were made anew 30 to 79 times in each.** The budget for memory shared with the card fell to 400 MiB as soon as the PC had less than 0.8 GiB free, which is less than one picture needs: each

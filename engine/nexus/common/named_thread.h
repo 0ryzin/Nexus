@@ -80,8 +80,8 @@ private:
         return clock_gettime(clock_, &t) ? 0 : static_cast<double>(t.tv_sec) + static_cast<double>(t.tv_nsec) / 1e9;
 #endif
     }
-    static std::mutex& Lock() { static std::mutex m; return m; }
-    static std::vector<NamedThread*>& All() { static std::vector<NamedThread*> v; return v; }
+    static std::mutex& Lock() { static auto* const m = new std::mutex; return *m; }
+    static std::vector<NamedThread*>& All() { static auto* const v = new std::vector<NamedThread*>; return *v; } // never freed: a thread may end after the program's statics have
     std::string name_;
 #ifdef _WIN32
     HANDLE thread_ = nullptr;
