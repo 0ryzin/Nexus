@@ -725,6 +725,14 @@ which tables of memory 7.9 s and pipelines 6.6 s; RAM at most 7.9 GB.
 
 Changed for test build 30, measured in the sandbox only: 98,600 instructions a draw with 16 textures on the graphics thread before the last changes (`gpu_bench`, frames 4 to 9). What the changes are worth in a game is not known yet.
 
+### What test build 33's logs say (RTX 4060)
+
+*Final Fantasy Resonance*: about 25 to 27 pictures a second in the world by the user's eye; a picture of 1,122 draws and launches took 75.7 ms, 34 us of the graphics thread each, which was at work only about half of the time; the game's own cores about 30 ms a picture.
+1,540 waits for the card, 1,132 of them for the size of one launch. *Ocarina of Time*: 20 pipelines in 4.2 s; a picture of the world 1.8 to 5 s, with 30 to 79 tables of memory of about 60 ms each. The menu: 4,238 pictures, 4,620 waits for reports and 4,359 to write
+what the card used. Its film: 2,019 pictures in 57 s, 1,983 late, 15.3 ms each. A read of the disk 11.7 ms.
+
+Changed for test build 34 in number of waits, not in speed measured anywhere: see "What test build 33 showed". A draw with 16 textures needs 100,300 instructions of the graphics thread (`gpu_bench`; 100,700 before).
+
 ### What test build 32's logs say (RTX 4060)
 
 *Final Fantasy Resonance*, its pictures with 600 draws and launches or more: 1,106 on average, 71.8 ms; the graphics thread idle for 20.6 % and waiting for the card for about 12 %; `Maxwell3D::Draw` 48 %, the driver about 10 %, the heap 6 %. Written back through the processor:

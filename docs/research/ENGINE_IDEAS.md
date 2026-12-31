@@ -106,3 +106,10 @@ Fritchii's own releases page could not be opened from here; what is said of it c
   draws in their A/B runs. NEXUS has the same limit in Final Fantasy Resonance (docs/PERFORMANCE.md); a split of its own design is the next large step.
 - A texture keeps address 0 when the driver does not say that mappings can be modified (characteristics bit 34). NEXUS says so: the game calls nx2:gpu 212 in every log. So this is not why targets of Ocarina of Time have no memory.
 - What a macro reads from memory (MME_DMA) was never memory that programs had written, in their measurement. In NEXUS each such read waited for all work; it only waits for work that writes there now.
+
+## Facts used for test build 34 (31 Dec 2026; no code)
+
+- A volume with a single level keeps the depth of its blocks as given; only volumes with levels have it made smaller for the later ones (a comment in Lichii's texture utilities, itself from yuzu).
+- F2IP's bit 74 is `.NTZ`, and the conversion is the same with it (a comment in the tests of Lichii's lowering). ATOMS.POPC.INC (operation 0xF8C) adds one for each thread and returns nothing when its target is RZ (a comment in Lichii's lowering).
+- Launches whose size is in memory: the order in which deko3d writes a launch descriptor's fields.
+- A film's picture may be left out without harm when its `refresh_frame_flags` is 0 (the AV1 specification, 7.20).

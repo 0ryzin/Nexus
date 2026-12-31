@@ -10,6 +10,8 @@ Not frame generation. What the NEXUS engine can actually change, from its source
 | Other Switch 2 games | They start one fixed step per VSync event: a higher rate runs faster than real time, a lower one slower | Default only | unavailable |
 | Switch 1 games | Run at their own rate; the engine's `fps_limit` only caps presents. Raising needs a game-specific mod for the exact build | Default; with a frame-rate mod on, NEXUS says the mod decides | unavailable / experimental (mod) |
 
+- NEXUS's own engine (test build 34 on) gets the rate too, for Ocarina of Time only (`[Renderer]/nexus_refresh_rate`, 30 to 240): it is how often the game is told that the screen refreshed. It has no built-in patch: above 60 the game keeps
+  its speed only with a mod in its file that reckons with the time passed. Without one it would run too fast. Not tried with the game.
 - Stored per game (`fps.target`), applied at launch after the global limits; "Game default"
   writes nothing, so the original behaviour returns. The global Switch 2 limit is unchanged.
 - NEXUS never downloads or installs patches. The Ocarina built-in is compiled into the engine

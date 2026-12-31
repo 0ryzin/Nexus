@@ -6,6 +6,9 @@ NEXUS is in preview. **0.9.13** is the latest delivered private test build; **0.
 
 ## Unreleased (after the 0.9.14 packages)
 
+- **Test build 34** (none of it tried with a game yet): *Final Fantasy Resonance*: the likely cause of the magenta blocks, a mistake of build 33, and two older ones like it; fewer stops for the graphics card in each picture.
+  *Ocarina of Time*: the graphics card's view of the game's memory is no longer thrown away and made again within each picture when the PC is short of memory (2 to 5 seconds a picture in build 33, and perhaps the black screen); more of its shaders are translated;
+  films leave pictures out instead of falling behind; with a frame-rate mod in the game's file, the refresh rate chosen in the app (30 to 240) now reaches NEXUS's own engine.
 - **Test build 33** (none of it tried with a game yet): *Ocarina of Time*'s black screen after loading has a cause: its programs that follow pointers took the graphics driver seconds each to build (40 seconds in all); they are far
   simpler now, in a test 25 to 90 times quicker to build. Its tables of light are drawn. *Final Fantasy Resonance* no longer waits for the graphics card at draws whose number the card itself works out, nor at its programs' code. Copies of drawn
   pictures stay on the card. Files are read by several threads without stopping the game. NEXUS remembers which of a game's code it had to translate and does it before it is needed from the second start on. The driver's part of drawing has a thread
