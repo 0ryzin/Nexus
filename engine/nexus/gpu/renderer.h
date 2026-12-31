@@ -230,7 +230,10 @@ public:
     virtual bool Holds() const { return false; }
     // Takes `f`, which writes `bytes` at `address` (none: it writes no guest memory), and runs it when the work before it is
     // done, in order. False: that is now, and the caller does it.
-    virtual bool Later(AddressSpace& as, u64 address, u32 bytes, std::function<void()> f) { (void)as; (void)address; (void)bytes; (void)f; return false; }
+    // `value`: what it will be there, when that is a number that is known.
+    virtual bool Later(AddressSpace& as, u64 address, u32 bytes, std::function<void()> f, const u64* value = nullptr) { (void)as; (void)address; (void)bytes; (void)f; (void)value; return false; }
+    // The last number that is still to be written to exactly this place, by a release before now: false when there is none, or it is not known.
+    virtual bool ToCome(const AddressSpace& as, u64 address, u32 bytes, u64& value) const { (void)as; (void)address; (void)bytes; (void)value; return false; }
     // Runs what Later took and is due; waits for at most `ns`. True: there is more to come.
     virtual bool Poll(u64 ns) { (void)ns; return false; }
 };

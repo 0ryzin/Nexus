@@ -2186,6 +2186,26 @@ int main(int argc, char** argv) {
                 int bad = 0;
                 for (u32 k = 0; k < out.size(); ++k) bad += (out[k] == 7) != ((k % 8 < 5 && k / 8 % 8 < 3 && k / 64 < 2) || (twice && k < 8));
                 CHECK(!bad, "a grid on the card%s%s: %d groups differ", two ? ", in halves" : "", twice ? ", and another" : "", bad);
+                if (dev->caps().indirect && dev->caps().host_import && dev->caps().direct_images && !Rig::Swapped() && !twice) {
+                    // a signal, and a wait for it by the card's own next work, while a program's writes are on their way; and constants that come
+                    // with the commands over memory that the program reads: nobody waits for that
+                    const u64 reports = renderer.waits().report, writes = renderer.waits().write, reads = renderer.waits().read;
+                    const u64 sem = kGpu + 0x60000;
+                    r.IncSub(1, 0x02B4, {u32(kQmd >> 8)}); r.IncSub(1, 0x02BC, {3});
+                    r.Inc(0x1B00, {u32(sem >> 32), u32(sem), 5, 1u << 28}); // release
+                    r.Inc(0x1B00, {u32(sem >> 32), u32(sem), 5, 1u << 28 | 1u << 16 | 1u}); // and acquire, >=
+                    r.Inc(0x2380, {0x1000, u32(kFrom >> 32), u32(kFrom)});
+                    r.Inc(0x238C, {0});
+                    r.W((1u << 29) | (3u << 16) | (0x2390 / 4)); for (u32 w : {9u, 8u, 7u}) r.W(w);
+                    r.IncSub(1, 0x02B4, {u32(kQmd >> 8)}); r.IncSub(1, 0x02BC, {3});
+                    CHECK(r.Submit(gap), "a signal waited for by the card: %s", gap.c_str());
+                    CHECK(renderer.waits().report == reports && renderer.waits().write == writes && renderer.waits().read == reads, "a signal waited for by the card, and constants: %llu, %llu, %llu waits",
+                          (unsigned long long)(renderer.waits().report - reports), (unsigned long long)(renderer.waits().write - writes), (unsigned long long)(renderer.waits().read - reads));
+                    u32 now[3] = {}, signal = 0;
+                    r.Get(kCounts, now, 12);
+                    r.Get(sem, &signal, 4);
+                    CHECK(now[0] == 9 && now[1] == 8 && now[2] == 7 && signal == 5, "constants in their turn: %u %u %u, the signal %u", now[0], now[1], now[2], signal);
+                }
             }
     }
 

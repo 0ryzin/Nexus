@@ -54,7 +54,8 @@ public:
     u64 samples() const; // counted by draws that have completed
     bool any_pending() const { return !waiting_.empty(); }
     // `f` writes `bytes` there (none: something else) once everything submitted has completed; until then it is pending.
-    void Later(AddressSpace& as, u64 address, u32 bytes, std::function<void()> f);
+    void Later(AddressSpace& as, u64 address, u32 bytes, std::function<void()> f, const u64* value = nullptr);
+    bool ToCome(const AddressSpace& as, u64 address, u32 bytes, u64& value) const; // Renderer::ToCome
     void Forget(const AddressSpace& as);
 
 private:
@@ -67,7 +68,7 @@ private:
     VkQueryPipelineStatisticFlags bits_ = 0;
     bool count_samples_ = false, count_statistics_ = false;
     u64 value_[32] = {};
-    struct Waiting { AddressSpace* as; u64 address; u32 bytes; };
+    struct Waiting { AddressSpace* as; u64 address; u32 bytes; bool known = false; u64 value = 0; };
     std::map<u64, Waiting> waiting_;
     u64 next_id_ = 0;
 

@@ -78,7 +78,8 @@ public:
     u64 kept_busy() const { return kept_busy_; } // batches that went because the device had nothing to do
     u64 signals_held() const { return signals_held_; } // that did not start a batch of their own
     void Overwritten(AddressSpace& as, u64 address, u64 row_bytes, u32 rows) override { surfaces_.Overwritten(as, address, row_bytes, rows); }
-    bool Later(AddressSpace& as, u64 address, u32 bytes, std::function<void()> f) override;
+    bool Later(AddressSpace& as, u64 address, u32 bytes, std::function<void()> f, const u64* value) override;
+    bool ToCome(const AddressSpace& as, u64 address, u32 bytes, u64& value) const override { return counters_.ToCome(as, address, bytes, value); }
     bool Poll(u64 ns) override;
     // Why the renderer waited for the device: a synchronisation point, an engine's reads and writes, a change of mappings.
     struct Waits { std::atomic<u64> sync{0}, read{0}, write{0}, map{0}, report{0}; };
@@ -218,6 +219,7 @@ private:
     Tiler tiler_{dev_, view_};
     RectMover mover_{dev_};
     u64 rect_moves_ = 0;
+    u32 small_moves_ = 0; // since the last submission, of a few words
     SceneLog scene_{dev_};
     std::map<u64, u32> tables_; // LogTable: how often each program's volumes were told
     // A table of colours that came out as one colour is worked out on the processor (gpu/vk/table_run.h).

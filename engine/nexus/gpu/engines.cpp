@@ -113,7 +113,7 @@ bool Reduce(Gpu& gpu, AddressSpace& as, u64 addr, u32 payload, u32 op, bool is_s
     gpu.MeetWaiting(as);
     return true;
 }
-static bool Later(Gpu& gpu, AddressSpace& as, u64 addr, u32 bytes, std::function<void()> f) { return gpu.renderer && as.Find(addr) && as.Find(addr + bytes - 1) && gpu.renderer->Later(as, addr, bytes, std::move(f)); }
+static bool Later(Gpu& gpu, AddressSpace& as, u64 addr, u32 bytes, u64 value, std::function<void()> f) { return gpu.renderer && as.Find(addr) && as.Find(addr + bytes - 1) && gpu.renderer->Later(as, addr, bytes, std::move(f), &value); }
 static bool Release64Now(Gpu& gpu, AddressSpace& as, u64 addr, u64 payload, bool timestamp);
 static bool ReleaseNow(Gpu& gpu, AddressSpace& as, u64 addr, u32 payload, bool four_words) {
     if (!four_words) {
@@ -130,10 +130,10 @@ static bool ReleaseNow(Gpu& gpu, AddressSpace& as, u64 addr, u32 payload, bool f
     return true;
 }
 bool Release(Gpu& gpu, AddressSpace& as, u64 addr, u32 payload, bool four_words) {
-    return Later(gpu, as, addr, four_words ? 16 : 4, [&gpu, &as, addr, payload, four_words] { ReleaseNow(gpu, as, addr, payload, four_words); }) || ReleaseNow(gpu, as, addr, payload, four_words);
+    return Later(gpu, as, addr, four_words ? 16 : 4, payload, [&gpu, &as, addr, payload, four_words] { ReleaseNow(gpu, as, addr, payload, four_words); }) || ReleaseNow(gpu, as, addr, payload, four_words);
 }
 bool Release64(Gpu& gpu, AddressSpace& as, u64 addr, u64 payload, bool timestamp) {
-    if (Later(gpu, as, addr, timestamp ? 16 : 8, [&gpu, &as, addr, payload, timestamp] { Release64Now(gpu, as, addr, payload, timestamp); })) return true;
+    if (Later(gpu, as, addr, timestamp ? 16 : 8, payload, [&gpu, &as, addr, payload, timestamp] { Release64Now(gpu, as, addr, payload, timestamp); })) return true;
     return Release64Now(gpu, as, addr, payload, timestamp);
 }
 static bool Release64Now(Gpu& gpu, AddressSpace& as, u64 addr, u64 payload, bool timestamp) {
@@ -145,8 +145,13 @@ static bool Release64Now(Gpu& gpu, AddressSpace& as, u64 addr, u64 payload, bool
 }
 bool Acquire(Gpu& gpu, AddressSpace& as, u64 addr, u32 payload, u32 test, bool& met) {
     u32 v = 0;
-    if (!as.Read(addr, &v, 4)) return false;
-    v = gpu.semaphore_pages.Seen(as, addr, v);
+    // A release before this one that is still to come: the card's own work goes on in its order, so its value is what this sees, and nobody
+    // waits. (Read from memory, the processor waited for everything until then: in each picture of Ocarina of Time, 4,620 times.)
+    if (u64 to_come = 0; gpu.renderer && gpu.renderer->ToCome(as, addr, 4, to_come)) v = static_cast<u32>(to_come);
+    else {
+        if (!as.Read(addr, &v, 4)) return false;
+        v = gpu.semaphore_pages.Seen(as, addr, v);
+    }
     switch (test) {
     case AcqEqual: met = v == payload; break;
     case AcqStrictGeq: met = v >= payload; break;
@@ -185,7 +190,7 @@ namespace semaphore {
 bool Test(Gpu& gpu, AddressSpace& as, u64 addr, u64 want, u32 test, bool wide, bool& met) {
     if (!wide) return Acquire(gpu, as, addr, static_cast<u32>(want), test, met);
     u64 now = 0;
-    if (!as.Read(addr, &now, 8)) return false;
+    if (!(gpu.renderer && gpu.renderer->ToCome(as, addr, 8, now)) && !as.Read(addr, &now, 8)) return false;
     met = test == AcqEqual ? now == want : test == AcqStrictGeq ? now >= want : test == AcqCircularGeq ? static_cast<i64>(now - want) >= 0 : test == AcqAnd ? (now & want) != 0 : (now & want) == 0;
     return true;
 }
@@ -674,7 +679,8 @@ public:
     }
     Exec EndOfSegment(Ctx& c) override {
         if (const Exec e = FlushMacro(c); e != Exec::Done) return e;
-        return FlushDraw(c);
+        if (const Exec e = FlushDraw(c); e != Exec::Done) return e;
+        return PutConstants(c);
     }
 
 private:
@@ -1074,10 +1080,11 @@ private:
         if (address) for (u32 k = 0; k < st.cbufs.size(); ++k) if (const ConstantBufferBinding& b = st.cbufs[k]; b.valid && address >= b.address && address - b.address < std::min(b.size, 0x10000u)) return k << 16 | static_cast<u32>(address - b.address);
         return ~0u;
     }
-    bool TakeInline(u64 address, u32 words, Ctx& c, Exec& r) override { return i2m_.Take(address, words, regs_, c, r); }
+    bool TakeInline(u64 address, u32 words, Ctx& c, Exec& r) override { return PutConstants(c) == Exec::Done && i2m_.Take(address, words, regs_, c, r); }
     bool TakeFromCard(u32 m, u64 address, u32 words, Ctx& c, Exec& r) override {
         const u32 j = (m - 0x3800) / 8;
         if (ampere_ || !(m & 4) || !pending_ || pending_macro_ != j || (words != 4 && words != 5) || (address & 3) || !c.gpu.renderer) return false;
+        if (PutConstants(c) != Exec::Done) { r = Exec::Stop; return true; }
         const u32 n = words;
         const auto no = [&](const std::string& why) { ++c.gpu.renderer->counts_read; c.gpu.TellOnce("a draw's counts, which a program of the graphics card makes, are read by the processor, which waits for them: " + why); return false; };
         const std::array<std::array<u32, 5>, 2> marks = {{{0x3FF, 1, 0x3A52A5, 0x51B31B3, 0x611D11D}, {0x5FD, 2, 0x4C74C7, 0x5239239, 0x6157157}}};
@@ -1302,8 +1309,29 @@ private:
         }, [&](u32 m) { return shadow_[m / 4]; }, c);
     }
 
+    // The words that LOAD_CONSTANT_BUFFER brought, all at once when something else comes. Programs of pictures before this one may still use that
+    // memory: then the card writes it, in its turn.
+    Exec PutConstants(Ctx& c) {
+        if (loaded_.empty()) return Exec::Done;
+        const std::vector<u32> words = std::exchange(loaded_, {});
+        RectCopy r;
+        r.dst.address = loaded_at_;
+        r.row_bytes = static_cast<u32>(words.size() * 4);
+        r.dst.pitch_bytes = r.row_bytes;
+        r.rows = 1;
+        r.data = reinterpret_cast<const u8*>(words.data());
+        std::string why;
+        if (c.gpu.renderer && c.gpu.renderer->CopyRect(r, c.as, why)) return Exec::Done;
+        if (!why.empty()) return c.Gap("LOAD_CONSTANT_BUFFER: " + why);
+        if (!c.as.Write(loaded_at_, words.data(), words.size() * 4)) return c.Gap("GPU channel error: constant buffer at unmapped GPU address " + Hex(loaded_at_));
+        return Exec::Done;
+    }
+    std::vector<u32> loaded_; // of LOAD_CONSTANT_BUFFER, not written yet
+    u64 loaded_at_ = 0;
+
     Exec Method(u32 m, u32 v, Ctx& c) {
         if (m / 4 >= regs_.size()) return c.Gap("GPU channel error: 3D method " + Hex(m));
+        if (!loaded_.empty() && !(m >= 0x2390 && m < 0x23D0)) if (const Exec e = PutConstants(c); e != Exec::Done) return e;
         // The macro shadow RAM (SET_MME_SHADOW_RAM_CONTROL, from the mode names and deko3d's use of them): a
         // copy of what was written, which macros read. METHOD_TRACK and METHOD_TRACK_WITH_FILTER keep it up
         // to date (what the filter leaves out is not documented: nothing is left out here), PASSTHROUGH
@@ -1438,7 +1466,9 @@ private:
             const u32 size = Bits(regs_[0x2380 / 4], 16, 0);
             const u64 addr = (u64{regs_[0x2384 / 4] & 0xFF} << 32) | regs_[0x2388 / 4];
             if (cb_offset_ + 4 > size) return c.Gap("GPU channel error: LOAD_CONSTANT_BUFFER past the buffer's size");
-            if (!c.as.Write(addr + cb_offset_, &v, 4)) return c.Gap("GPU channel error: constant buffer at unmapped GPU address " + Hex(addr + cb_offset_));
+            if (!loaded_.empty() && loaded_at_ + loaded_.size() * 4 != addr + cb_offset_) if (const Exec e = PutConstants(c); e != Exec::Done) return e;
+            if (loaded_.empty()) loaded_at_ = addr + cb_offset_;
+            loaded_.push_back(v);
             cb_offset_ += 4;
             regs_[0x238C / 4] = cb_offset_;
             return Exec::Done;

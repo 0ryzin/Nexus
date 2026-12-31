@@ -56,8 +56,7 @@ std::string Counters::Want(u32 report) {
 std::string Counters::Report(const ReportCall& r, AddressSpace& as) {
     if (std::string e = Want(r.report); !e.empty()) return e;
     const u32 bytes = r.four_words ? 16 : 4;
-    u8 probe[16];
-    if (!as.Read(r.address, probe, bytes)) return "a report at an unmapped GPU address";
+    if (!as.Find(r.address) || !as.Find(r.address + bytes - 1)) return "a report at an unmapped GPU address"; // (read, one that is still to come there would be waited for)
     const u64 id = next_id_++;
     waiting_[id] = {&as, r.address, bytes};
     if (on_waiting) on_waiting();
@@ -78,9 +77,19 @@ std::string Counters::Report(const ReportCall& r, AddressSpace& as) {
     return {};
 }
 
-void Counters::Later(AddressSpace& as, u64 address, u32 bytes, std::function<void()> f) {
+bool Counters::ToCome(const AddressSpace& as, u64 address, u32 bytes, u64& value) const {
+    for (auto it = waiting_.rbegin(); it != waiting_.rend(); ++it) {
+        const Waiting& w = it->second;
+        if (w.as != &as || w.address >= address + bytes || address >= w.address + w.bytes) continue;
+        if (!w.known || w.address != address || (w.bytes == 4 && bytes > 4)) return false;
+        value = w.value;
+        return true;
+    }
+    return false;
+}
+void Counters::Later(AddressSpace& as, u64 address, u32 bytes, std::function<void()> f, const u64* value) {
     const u64 id = next_id_++;
-    waiting_[id] = {&as, address, bytes};
+    waiting_[id] = {&as, address, bytes, value != nullptr, value ? *value : 0};
     if (on_waiting) on_waiting();
     dev_.AfterFlying([this, id, f = std::move(f)] {
         if (waiting_.erase(id)) f(); // (or the address space has gone)

@@ -373,18 +373,19 @@ std::string VulkanRenderer::Submit(AddressSpace& as, bool last) {
     }
     holds_ = false;
     kicked_ = std::chrono::steady_clock::now();
+    small_moves_ = 0;
     if (std::string e = surfaces_.SendAhead(as); !e.empty()) return "renderer: " + e;
     std::string why;
     if (!dev_.KickOn(why)) return "renderer: " + why;
     return AfterWork(as);
 }
-bool VulkanRenderer::Later(AddressSpace& as, u64 address, u32 bytes, std::function<void()> f) {
+bool VulkanRenderer::Later(AddressSpace& as, u64 address, u32 bytes, std::function<void()> f, const u64* value) {
     if (holds_ && dev_.batch_open()) {
         counters_.Later(as, address, bytes, [this, f = std::move(f)] {
             const bool was = std::exchange(signalling_, true);
             f();
             signalling_ = was;
-        });
+        }, value);
         return true;
     }
     // Only where someone could tell: programs use guest memory in place, or reports and signals before this one still wait.
@@ -397,7 +398,7 @@ bool VulkanRenderer::Later(AddressSpace& as, u64 address, u32 bytes, std::functi
         signalling_ = true;
         f();
         signalling_ = was;
-    });
+    }, value);
     return true;
 }
 bool VulkanRenderer::Poll(u64 ns) {
@@ -420,7 +421,8 @@ std::string VulkanRenderer::Report(const ReportCall& r, AddressSpace& as) {
     Attach(as);
     if (!r.report && Overlapped()) { // only a value that says "this far": as a syncpoint
         if (std::string e = Submit(as, false); !e.empty()) return e;
-        if (as.Find(r.address) && Later(as, r.address, r.four_words ? 16 : 4, [this, r, &as] { counters_.Release(r, as); })) return {};
+        const u64 value = r.four_words || !r.high_word ? r.payload : 0;
+        if (as.Find(r.address) && Later(as, r.address, r.four_words ? 16 : 4, [this, r, &as] { counters_.Release(r, as); }, &value)) return {};
         return counters_.Release(r, as);
     }
     return counters_.Report(r, as);
@@ -561,7 +563,7 @@ std::string VulkanRenderer::WaitedMostFor() const {
     std::vector<std::pair<u64, std::string>> most;
     for (const auto& [why, n] : waited_for_) {
         char b[160];
-        std::snprintf(b, sizeof b, "%llu (%.0f ms) to read %s after program 0x%llx%s", static_cast<unsigned long long>(n.times), static_cast<double>(n.ns) / 1e6, std::get<0>(why).c_str(), static_cast<unsigned long long>(std::get<1>(why)), std::get<2>(why) ? " (it can write anywhere)" : "");
+        std::snprintf(b, sizeof b, "%llu (%.0f ms) %s after program 0x%llx%s", static_cast<unsigned long long>(n.times), static_cast<double>(n.ns) / 1e6, std::get<0>(why).c_str(), static_cast<unsigned long long>(std::get<1>(why)), std::get<2>(why) ? " (it can write anywhere)" : "");
         most.emplace_back(n.ns, b + n.first);
     }
     std::sort(most.rbegin(), most.rend());
@@ -580,12 +582,12 @@ const VulkanRenderer::InPlaceUse* VulkanRenderer::UseOver(const AddressSpace& as
 bool VulkanRenderer::InTheWay(const AddressSpace& as, u64 gpu_addr, u64 size, Kind kind) {
     if (kind == Kind::Map) return false; // (the work goes by the host's addresses, which stay until it is done)
     const InPlaceUse* const u = UseOver(as, gpu_addr, size, kind == Kind::Read);
-    if (u && kind == Kind::Read) {
-        if (awaited_.size() < 1024 || awaited_.count(u->program)) ++awaited_[u->program].waits;
+    if (u) {
+        if (kind == Kind::Read && (awaited_.size() < 1024 || awaited_.count(u->program))) ++awaited_[u->program].waits;
         std::lock_guard<std::mutex> g(waited_lock_);
         const char* const what = reading_ == kCommands && as.reading ? as.reading : reading_;
         waited_last_ = nullptr;
-        if (const std::tuple key{std::string(what), u->program, !u->at}; waited_for_.size() < 256 || waited_for_.count(key)) {
+        if (const std::tuple key{std::string(kind == Kind::Read ? "to read " : "to write over ") + what, u->program, !u->at}; waited_for_.size() < 256 || waited_for_.count(key)) {
             waited_last_ = &waited_for_[key];
             if (!waited_last_->times++) {
                 char b[160];
@@ -919,14 +921,25 @@ bool VulkanRenderer::BeforeAccess(AddressSpace& as, u64 gpu_addr, u64 size, Kind
             if (!Overlapped() || dev_.results_wanted()) { ok = FlushBatch(flush_error_); break; }
             ok = (batch <= dev_.batches() || dev_.Kick(flush_error_)) && dev_.WaitFor(batch, flush_error_);
         }
-        if (kind == Kind::Read && waited_last_) {
+        if (waited_last_) {
             std::lock_guard<std::mutex> g(waited_lock_);
             waited_last_->ns += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count());
         }
         if (!ok) return false;
     }
     const u64 end = gpu_addr + size < gpu_addr ? ~u64{0} : gpu_addr + size;
-    if (dev_.busy() && counters_.Pending(as, gpu_addr, end) && (++why_waited_.report, !FlushBatch(flush_error_))) return false; // a report that is still to be written
+    if (dev_.busy() && counters_.Pending(as, gpu_addr, end)) { // a report that is still to be written
+        ++why_waited_.report;
+        const auto from = std::chrono::steady_clock::now();
+        if (!FlushBatch(flush_error_)) return false;
+        std::lock_guard<std::mutex> g(waited_lock_);
+        const std::tuple key{std::string(kind == Kind::Read ? "to read " : kind == Kind::Write ? "to write over " : "to map ") + (reading_ == kCommands && as.reading ? as.reading : reading_) + " where a signal or a report is still to come", u64{0}, false};
+        if (waited_for_.size() < 256 || waited_for_.count(key)) {
+            Waited& w = waited_for_[key];
+            if (!w.times++) { char b[64]; std::snprintf(b, sizeof b, "; the first: %llu bytes at 0x%llx", static_cast<unsigned long long>(size), static_cast<unsigned long long>(gpu_addr)); w.first = b; }
+            w.ns += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count());
+        }
+    }
     if (!surfaces_.any_dirty() || surfaces_.flushing()) return true;
     const SurfaceCache::Because why_now(surfaces_, reading_ == kCommands && as.reading ? as.reading : reading_, kind == Kind::Read ? 1 : 2);
     flush_error_ = surfaces_.Flush(as, gpu_addr, end);
@@ -2398,7 +2411,6 @@ static std::pair<u64, u64> RangeOf(const RectSide& s, u32 row_bytes, u32 rows) {
 // Ocarina of Time copies over pictures of other sizes. Each waited for all the work before it: 1 to 8 ms.)
 bool VulkanRenderer::MoveRect(const RectCopy& r, AddressSpace& as, std::string& why) {
     if (!view_.available() || !dev_.caps().direct_images || !RectMover::Fits(r)) return false;
-    if (r.data && r.dst.pitch && u64{r.row_bytes} * r.rows <= 4096) return false; // (constants, that the processor will read)
     const auto [from_lo, from_hi] = r.data ? std::pair{u64{0}, u64{r.row_bytes} * r.rows} : RangeOf(r.src, r.row_bytes, r.rows);
     const auto [to_lo, to_hi] = RangeOf(r.dst, r.row_bytes, r.rows);
     if (from_hi - from_lo > u64{256} << 20 || to_hi - to_lo > u64{256} << 20) return false;
@@ -2411,6 +2423,8 @@ bool VulkanRenderer::MoveRect(const RectCopy& r, AddressSpace& as, std::string& 
     if (!source && !drawn && !(busy && uses_.Over(out, false, done))) return false; // (nothing to wait for)
     // (all of a picture from the game's memory: what was drawn there need not come back, see Overwritten)
     if (!source && drawn && !r.dst.pitch && !r.dst.x && !r.dst.y && r.row_bytes == r.dst.bl.width_bytes && r.rows == r.dst.bl.height && r.dst.bl.depth <= 1) return false;
+    // A few words at a time (constants): not without end, each parts the card's work before it from that after it; then one wait frees them all.
+    if (r.data && u64{r.row_bytes} * r.rows <= 4096 && ++small_moves_ > 64) return false;
     if (!mover_.Ready()) return false;
     dev_.BeginOperation();
     view_.BeginOperation();
