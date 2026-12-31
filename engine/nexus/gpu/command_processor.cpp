@@ -120,7 +120,7 @@ Exec HostMethod(u32 method, u32 value, Ctx& c) {
             c.gpu.Increment(c.as, id);
             return Exec::Done;
         }
-        if (op == 0) return c.gpu.syncpoints.Reached(id, ch.syncpoint_payload) ? Exec::Done : Exec::Blocked;
+        if (op == 0) return c.gpu.syncpoints.WillBeReached(id, ch.syncpoint_payload) ? Exec::Done : Exec::Blocked;
         return c.Gap("SYNCPOINTB operation " + std::to_string(op) + " (wait base)");
     }
     case 0x078: return Exec::Done; // WFI: execution is in order
@@ -200,7 +200,10 @@ bool Gpu::RunQueued(std::string& gap) {
 std::string Gpu::Synchronise(AddressSpace& as) { return renderer ? renderer->Flush(as) : std::string(); }
 std::string Gpu::BeforeSignal(AddressSpace& as, bool last) { return renderer ? renderer->Submit(as, last) : std::string(); }
 void Gpu::Increment(AddressSpace& as, u32 id) {
-    if (!renderer || !renderer->Later(as, 0, 0, [this, id] { syncpoints.Increment(id); })) syncpoints.Increment(id);
+    syncpoints.ToCome(id, 1);
+    if (renderer && renderer->Later(as, 0, 0, [this, id] { syncpoints.ToCome(id, -1); syncpoints.Increment(id); })) return;
+    syncpoints.ToCome(id, -1);
+    syncpoints.Increment(id);
 }
 
 Exec Gpu::RunChannel(Channel& ch, std::string& gap, bool& progress) {
@@ -215,7 +218,7 @@ Exec Gpu::RunChannel(Channel& ch, std::string& gap, bool& progress) {
             if (ch.queue.empty()) return Exec::Done;
             WorkItem w = ch.queue.front();
             if (Syncpoints::Valid(w.wait.id)) { // a fence this work waits for
-                if (!syncpoints.FenceReached(w.wait)) return Exec::Blocked;
+                if (!syncpoints.WillBeReached(w.wait.id, w.wait.value)) return Exec::Blocked;
                 ch.queue.pop_front();
                 progress = true;
                 continue;

@@ -515,7 +515,8 @@ const VulkanRenderer::InPlaceUse* VulkanRenderer::InPlaceUses::Over(const Addres
 }
 bool VulkanRenderer::ReadInPlace(AddressSpace& as, u64 address, u64 size, VkBuffer& buffer, VkDeviceSize& offset) {
     if (!size) return false;
-    if (const CachedSurface* m = surfaces_.NewestMirror(as, address, size)) { // programs wrote it, into the graphics card's memory
+    if (CachedSurface* m = surfaces_.NewestMirror(as, address, size)) { // programs wrote it, into the graphics card's memory
+        surfaces_.Uses(m);
         buffer = m->mirror.buffer;
         offset = m->mirror.offset + (address - m->address);
         ++spared;

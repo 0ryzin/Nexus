@@ -137,7 +137,7 @@ int main() {
     Check2("IABS", [](S, S b) { return A1(0x13, 3, b); }, [](u32, u32 b) { return static_cast<i32>(b) < 0 ? 0u - b : b; });
     Check2("I2F s32", [](S, S b) { return A1(0x106, 3, b).F(74, 1, 1).F(75, 2, 2).F(84, 2, 2); }, [](u32, u32 b) { return Bi(static_cast<float>(static_cast<i32>(b))); });
     Check2("I2F s16.H0", [](S, S b) { return A1(0x106, 3, b).F(74, 1, 1).F(75, 2, 2).F(84, 2, 1); }, [](u32, u32 b) { return Bi(static_cast<float>(static_cast<int16_t>(b))); });
-    Check2("F2IP u8", [](S a, S b) { return A2(0x043, 3, a, b).F(64, 8, 255); }, [](u32 a, u32 b) {
+    for (u32 ntz = 0; ntz < 2; ++ntz) Check2("F2IP u8", [ntz](S a, S b) { return A2(0x043, 3, a, b).F(64, 8, 255).F(74, 1, ntz); }, [](u32 a, u32 b) {
         const auto byte = [](u32 v) { const float f = Fl(v); return std::isnan(f) ? 0u : static_cast<u32>(std::nearbyint(std::min(std::max(f, 0.0f), 255.0f))); };
         return byte(b) | byte(a) << 8; });
     Check2("I2F u32", [](S, S b) { return A1(0x106, 3, b).F(75, 2, 2).F(84, 2, 2); }, [](u32, u32 b) { return Bi(static_cast<float>(b)); });

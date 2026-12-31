@@ -665,9 +665,10 @@ private:
         return true;
     }
     // F2IP.U8: the second operand's integer in the low byte, the first's above it, saturated (which operand goes where, and that the
-    // rounding is in bits 79:78: facts from the Lichii engine).
+    // rounding is in bits 79:78: facts from the Lichii engine; .NTZ, bit 74, only says that a value that is no number raises nothing, a fact
+    // from a comment in its tests).
     bool F2ip() {
-        if (i_.Bits(64, 8) != 255 || i_.Bits(72, 6)) return Unsupported("two floats to bytes with a mode or a third operand (mode " + Hex(i_.Bits(72, 6)) + ", third R" + std::to_string(i_.Bits(64, 8)) + ", rounding " + std::to_string(i_.Bits(78, 2)) + ")");
+        if (i_.Bits(64, 8) != 255 || (i_.Bits(72, 6) & ~4u)) return Unsupported("two floats to bytes with a mode or a third operand (mode " + Hex(i_.Bits(72, 6)) + ", third R" + std::to_string(i_.Bits(64, 8)) + ", rounding " + std::to_string(i_.Bits(78, 2)) + ")");
         const auto byte = [&](const Src& s) {
             const u32 r = Emit(Opcode::FRound, Type::F32, {Fl(s)}, i_.Bits(78, 2));
             const u32 n = Emit(Opcode::CvtFToU, Type::U32, {r});
@@ -915,6 +916,13 @@ private:
         u32 what;
         if (!AtomicOp(87, 4, false, what)) return false;
         SetD(Effect(Opcode::SharedAtomic, Type::U32, {a, RegAt(i_.Bits(32, 8), 0)}, what));
+        return true;
+    }
+    // ATOMS.POPC.INC: the number of threads that come here is added; what was there goes nowhere (a fact from the Lichii engine).
+    bool SharedCount() {
+        if (!SharedCommon()) return false;
+        if (i_.Bits(16, 8) != 255) return Unsupported("a count of threads with a result");
+        Effect(Opcode::SharedAtomic, Type::U32, {NearAddress(-1, true), ImmU(1)}, AtomAdd);
         return true;
     }
     bool SharedCas() {
@@ -1324,6 +1332,7 @@ private:
         case 0x3A9: return AtomgCas();
         case 0x38C: case 0x98C: return SharedAtomicOf();
         case 0x38D: return SharedCas();
+        case 0xF8C: return SharedCount();
         case 0x998: return ImageAccessOf(false, false, true);
         case 0x99A: return ImageAccessOf(false, true, true);
         case 0x99C: return ImageAccessOf(true, false, true);

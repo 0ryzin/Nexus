@@ -538,7 +538,8 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
                 for (u32 k = 0; k < l.layers; ++k)
                     for (u32 i = 0; i < l.levels; ++i) {
                         const u64 part = p.header.address + u64{k} * l.layer_stride + l.level[i].offset;
-                        const CachedSurface* const m = surfaces_->NewestMirror(as, part, l.level[i].bytes);
+                        CachedSurface* const m = surfaces_->NewestMirror(as, part, l.level[i].bytes);
+                        if (m) surfaces_->Uses(m); // (not to be given away before this operation has read it)
                         t.parts.push_back(m ? m->mirror.address + (part - m->address) : 0);
                         if (m) continue;
                         if (!at) { t.parts.clear(); k = l.layers - 1; break; } // (in several pieces: only what a program has just written, from where it is)

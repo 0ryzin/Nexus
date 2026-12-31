@@ -537,6 +537,35 @@ int main() {
         }
         CHECK(fits, "reductions fit no size of a subgroup (%x %x %x %x %x %x %x)", b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
     }
+    { // 3c: ATOMS.POPC.INC: 64 threads count themselves in shared memory, and each reads the number after a barrier
+        Rig r(&renderer);
+        a::Asm cs;
+        cs << a::Raw(0x919).F(16, 8, 0).F(72, 8, 0x21).F(81, 3, 7) << a::Mov(2, a::cb(0, 0)) << a::Mov(3, a::cb(0, 4))
+           << a::Raw(0x825).F(16, 8, 4).F(24, 8, 0).F(32, 32, 4).F(64, 8, 2).F(81, 3, 7).F(87, 4, 15) // r4 = r0 * 4 + r2
+           << a::Raw(0x388).F(24, 8, a::RZ).F(32, 8, a::RZ).F(40, 24, 8).F(73, 3, 4) << a::Raw(0xB1D).F(77, 1, 1) // [8] = 0, and all of them have done so
+           << a::Raw(0xF8C).F(16, 8, a::RZ).F(24, 8, a::RZ).F(40, 24, 8)                               // [8] += 1
+           << a::Raw(0xB1D).F(77, 1, 1)                                                                  // BAR.SYNC
+           << a::Raw(0x984).F(16, 8, 9).F(24, 8, a::RZ).F(40, 24, 8).F(73, 3, 4)                        // r9 = [8]
+           << a::Raw(0x386).F(24, 8, 4).F(32, 8, 9).F(72, 1, 1).F(73, 3, 4) << a::Exit();
+        r.Program(kPrograms + 0x2000, nullptr, cs);
+        const std::vector<u32> zeros(64);
+        r.Put(kBuf, zeros.data(), 256);
+        const u32 words[2] = {u32(kBuf), u32(kBuf >> 32)};
+        r.Put(kCbuf + 0x200, words, 8);
+        u32 q[64] = {};
+        const auto set = [&](u32 hi, u32 lo, u64 v) { for (u32 k = lo; k <= hi; ++k) if (v >> (k - lo) & 1) q[k / 32] |= 1u << (k % 32); };
+        set(583, 580, 3); set(1567, 1536, u32(kPrograms + 0x2000)); set(1584, 1568, (kPrograms + 0x2000) >> 32);
+        set(415, 384, 1); set(431, 416, 1); set(463, 448, 1); set(607, 592, 64); set(623, 608, 1); set(639, 624, 1); set(561, 544, 256);
+        set(640, 640, 1); set(1055, 1024, u32(kCbuf + 0x200)); set(1072, 1056, (kCbuf + 0x200) >> 32); set(1087, 1075, 0x10);
+        r.Put(kQmd, q, 256);
+        r.Inc(1, 0x2B4, {u32(kQmd >> 8)}); r.Inc(1, 0x2BC, {3});
+        CHECK(r.Submit(gap), "threads counted in shared memory: %s", gap.c_str());
+        std::vector<u32> b(64);
+        r.Get(kBuf, b.data(), 256);
+        int bad = 0;
+        for (u32 v : b) bad += v < 1 || v > 64;
+        CHECK(!bad && b[0] == 64, "threads counted in shared memory: %u of 64 (%d wrong)", b[0], bad);
+    }
     { // 4: the copy class: lines into a block-linear surface at an origin of 32-bit coordinates, and the channel's semaphores
         Rig r(&renderer);
         std::vector<u32> src(8 * 4);

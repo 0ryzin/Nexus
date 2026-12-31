@@ -2137,8 +2137,8 @@ int main(int argc, char** argv) {
                 const u32 grid[3] = {5, 3, 2};
                 r.Put(kFrom, grid, sizeof grid);
                 r.Put(kOut, std::vector<u8>(0x1000, 0).data(), 0x1000);
-                const auto describe = [&](u64 at, u32 program, u32 x, u32 y, u32 z, u32 threads, u64 to) {
-                    const u32 c[9] = {u32(kFrom), u32(kFrom >> 32), 0x1000, 0, u32(to), u32(to >> 32), 0x10000, 0, 0};
+                const auto describe = [&](u64 at, u32 program, u32 x, u32 y, u32 z, u32 threads, u64 to, bool sized = true) {
+                    const u32 c[9] = {u32(kFrom), u32(kFrom >> 32), sized ? 0x1000u : 0, 0, u32(to), u32(to >> 32), sized ? 0x10000u : 0, 0, 0};
                     r.Put(at + 0x100, c, sizeof c);
                     std::vector<u32> qmd(64);
                     auto set = [&qmd](u32 hi, u32 lo, u32 v) { for (u32 k = lo; k <= hi; ++k) { const u32 bit = (v >> (k - lo)) & 1u; qmd[k / 32] = (qmd[k / 32] & ~(1u << (k % 32))) | (bit << (k % 32)); } };
@@ -2191,9 +2191,19 @@ int main(int argc, char** argv) {
                     // with the commands over memory that the program reads: nobody waits for that
                     const u64 reports = renderer.waits().report, writes = renderer.waits().write, reads = renderer.waits().read;
                     const u64 sem = kGpu + 0x60000;
-                    r.IncSub(1, 0x02B4, {u32(kQmd >> 8)}); r.IncSub(1, 0x02BC, {3});
+                    constexpr u64 kApart = 0x180000000, kApartCpu = 0x30000000; // (memory of its own: a pointer without a size reaches all of its mapping)
+                    auto apart = NewMemory(kApartCpu, 0x20000);
+                    r.ch.address_space->Reserve(0x20000, 0x20000, 0, true, kApart);
+                    r.ch.address_space->Map(apart, kApartCpu, 0x20000, 0x20000, 0, true, kApart);
+                    const auto busy = describe(kQmd + 0x400, 0x800, 512, 64, 16, 1, kApart, false); // (some milliseconds, in place)
+
+                    r.Put(kQmd + 0x400, busy.data(), 256);
+                    r.IncSub(1, 0x02B4, {u32((kQmd + 0x400) >> 8)}); r.IncSub(1, 0x02BC, {3});
                     r.Inc(0x1B00, {u32(sem >> 32), u32(sem), 5, 1u << 28}); // release
                     r.Inc(0x1B00, {u32(sem >> 32), u32(sem), 5, 1u << 28 | 1u << 16 | 1u}); // and acquire, >=
+                    const u32 point = r.gpu.syncpoints.Allocate(), first_value = r.gpu.syncpoints.Value(point);
+                    r.IncSub(0, 0x02C8, {point});
+                    r.W((1u << 29) | (2u << 16) | (0x70 / 4)); r.W(first_value + 1); r.W(point << 8); // and a wait for a syncpoint of its own
                     r.Inc(0x2380, {0x1000, u32(kFrom >> 32), u32(kFrom)});
                     r.Inc(0x238C, {0});
                     r.W((1u << 29) | (3u << 16) | (0x2390 / 4)); for (u32 w : {9u, 8u, 7u}) r.W(w);

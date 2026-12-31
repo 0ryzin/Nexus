@@ -58,6 +58,10 @@ public:
     static bool ValueReached(u32 value, u32 threshold) { return static_cast<i32>(value - threshold) >= 0; }
     bool Reached(u32 id, u32 threshold) const { return ValueReached(Value(id), threshold); }
     // A fence of a syncpoint NEXUS never handed out (for example id 0 or -1, "no fence") counts as reached.
+    // Increments that come when the card is done with what was recorded before them. What the card does later comes after them anyway: such work
+    // sees them as if they were there (the caller holds the work lock).
+    void ToCome(u32 id, int n) { if (Valid(id)) to_come_[id] += static_cast<u32>(n); }
+    bool WillBeReached(u32 id, u32 threshold) const { return Valid(id) && ValueReached(Value(id) + to_come_[id], threshold); }
     bool FenceReached(const Fence& f) const { return !Valid(f.id) || Reached(f.id, f.value); }
     // Called after every increment (nvhost-ctrl's asynchronous waits signal their events from it).
     std::function<void(u32 id, u32 value)> on_increment;
@@ -66,6 +70,7 @@ public:
 private:
     std::atomic<u32> value_[kSyncpointCount] = {}, max_[kSyncpointCount] = {}; // (the GPU's thread increments)
     bool used_[kSyncpointCount] = {};
+    std::atomic<u32> to_come_[kSyncpointCount] = {};
 };
 
 class AddressSpace;
