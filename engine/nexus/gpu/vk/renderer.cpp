@@ -540,6 +540,17 @@ bool VulkanRenderer::ReadDirectly(AddressSpace& as, u64 address, u64 size, VkBuf
     read_in_place_.push_back(at);
     return true;
 }
+// How much of [address, limit] is mapped, from its start on: games give a buffer's end more generously than it is.
+u64 VulkanRenderer::Mapped(const AddressSpace& as, u64 address, u64 limit) {
+    u64 n = 0;
+    for (const u64 all = limit - address + 1; n < all;) {
+        u64 base = 0;
+        const AddressSpace::Mapping* const m = as.Find(address + n, &base);
+        if (!m) break;
+        n = std::min(all, base + m->size - address);
+    }
+    return n;
+}
 bool VulkanRenderer::OnTheCard(AddressSpace& as, u64 address, u64 size) {
     if (!dev_.caps().indirect || !view_.available() || !dev_.caps().direct_images) return false;
     if (surfaces_.any_dirty() && surfaces_.NewestMirror(as, address, size)) return true;
@@ -1503,9 +1514,18 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     for (Stream& st : streams) st.host_stride = !st.wide ? st.stride : st.stride ? static_cast<u32>(st.parts.size()) * 16 : 0;
     // ---- indices (indexed draws): read here, so that the vertex streams are read up to the largest index ----
     const bool indirect = d.indirect != 0;
-    if (indirect && (convert || !caps.indirect || d.mesh || d.inline_indices || (d.indexed && d.index_size == 1) || (reg(0x0744) & 1) || trial_.on)) return kNotIndirect;
+    const auto needed = [&](const char* w) { why_counts = w; return std::string(kNotIndirect); };
+    if (indirect) {
+        if (convert) return needed("line loops, quads or polygons");
+        if (!caps.indirect) return needed("the device cannot take them");
+        if (d.mesh || d.inline_indices) return needed("a mesh, or indices that came with the commands");
+        if (d.indexed && d.index_size == 1) return needed("indices of one byte");
+        if (reg(0x0744) & 1) return needed("transform feedback");
+        if (trial_.on) return needed("a draw that is looked into");
+    }
     std::vector<u8> indices;
     bool restart = false; // Vulkan's: an index of all ones cuts a strip
+    bool rare_cuts = false; // as `cuts`, but the cut index is expected not to be there
     bool cuts = false;    // the guest's where Vulkan's does not do: any index (SET_DA_PRIMITIVE_RESTART_INDEX) in any topology
     const u32 cut_index = reg(0x1648);
     // SET_GLOBAL_BASE_VERTEX_INDEX is added to every index. (To the vertices of a non-indexed draw too: assumed;
@@ -1524,9 +1544,14 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
                                topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY;
             restart = strip && !convert && cut_index == all_ones;
             cuts = !restart; // done to the indices below
+            // Lists have no pieces to cut, and some games leave the cut index switched on for all they draw: where it is not among the
+            // indices, they are as they are. (Not looked for in a draw whose counts only the card knows.)
+            if (cuts && !strip && !convert && cut_index == all_ones && !d.inline_indices) { cuts = false; rare_cuts = true; }
         }
         if (indirect) {
-            if (cuts || d.index_limit < d.index_address || !ReadDirectly(as, d.index_address, d.index_limit - d.index_address + 1, kept_index_buffer, kept_index_offset) || kept_index_offset % d.index_size) return kNotIndirect;
+            if (cuts) return needed("a cut index");
+            if (d.index_limit < d.index_address || !ReadDirectly(as, d.index_address, Mapped(as, d.index_address, d.index_limit), kept_index_buffer, kept_index_offset)) return needed("its indices are not in one piece for the card");
+            if (kept_index_offset % d.index_size) return needed("where its indices begin");
         } else if (d.inline_indices) { // DRAW_INLINE_INDEX*: the indices came in the pushbuffer
             if (d.index_size != 4 || d.inline_indices->size() != d.vertex_count) return "renderer: inline index count";
             indices.resize(u64{d.vertex_count} * 4);
@@ -1537,6 +1562,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
             // indices past SET_INDEX_BUFFER_C/D's limit are not read: they are 0 (what the GPU takes there is not confirmed)
             const u64 inside = start < d.index_address || start > d.index_limit ? 0 : std::min(bytes, d.index_limit - start + 1);
             if (!convert && !cuts && inside == bytes) kept_indices = streams_.Find(as, start, bytes, d.index_size, restart);
+            if (kept_indices && rare_cuts && kept_indices->hi >= static_cast<i64>(cut_index)) { kept_indices = nullptr; cuts = true; }
             if (!kept_indices) indices.resize(bytes);
             if (inside && !kept_indices && !as.ReadZeros(start, indices.data(), inside)) notices.push_back("indices in unmapped GPU memory are read as zeros");
         }
@@ -1545,6 +1571,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         for (u32 i = 0; i < d.vertex_count && !kept_indices && !indirect; ++i) {
             u32 v = 0;
             std::memcpy(&v, &indices[u64{i} * d.index_size], d.index_size);
+            if (rare_cuts && v == cut_index) cuts = true;
             if ((restart || cuts) && v == cut_index) continue;
             lo = std::min<i64>(lo, v);
             hi = std::max<i64>(hi, v);
@@ -1631,7 +1658,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     // vertex, so that gl_VertexID includes it as OpenGL wants); without indices it counts from the first vertex if
     // SET_DA_OUTPUT VERTEX_ID_USES_ARRAY_START, else from 0 (rnndb VERTEX_ID_GEN_MODE). Vulkan's vertex index has the
     // base or first vertex in it: the program gets the difference.
-    if (indirect && (d.stages[1].shader->reads_vertex_id || d.stages[1].shader->reads_instance_id) && !d.stages[1].shader->iface.indirect) return kNotIndirect;
+    if (indirect && (d.stages[1].shader->reads_vertex_id || d.stages[1].shader->reads_instance_id) && !d.stages[1].shader->iface.indirect) return needed("its vertex program's numbers");
     const i32 vertex_id_offset = indirect ? (d.ids_from_base ? 0 : static_cast<i32>(reg(0x1118))) : static_cast<i32>(reg(0x1118)) - base_vertex - (d.indexed || (reg(0x164C) & 0x1000) ? 0 : static_cast<i32>(d.first_vertex));
     if (d.instance_count > 1 && d.instance) return "renderer: several instances that do not start at 0"; // (the engine never asks)
     std::vector<VkVertexInputBindingDescription> bindings;
@@ -1642,7 +1669,9 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         const bool per_instance = st.instance && (d.instance_count > 1 || indirect);
         bindings.push_back({s, st.instance && !per_instance ? 0u : st.host_stride, per_instance ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX});
         if (indirect) { // all of the stream, where it is
-            if (st.wide || (st.instance && st.divisor != 1) || st.limit < st.address || !ReadDirectly(as, st.address, st.limit - st.address + 1, st.kept, st.offset)) return kNotIndirect;
+            if (st.wide) return needed("vertices in a format that the device does not have");
+            if (st.instance && st.divisor != 1) return needed("a divisor of instances");
+            if (st.limit < st.address || !ReadDirectly(as, st.address, Mapped(as, st.address, st.limit), st.kept, st.offset)) return needed("its vertices are not in one piece for the card");
             continue;
         }
         const u64 last = per_instance ? d.instance_count - 1 : st.instance ? 0 : last_vertex;
@@ -1680,7 +1709,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
 
     VkBuffer counts_buffer = VK_NULL_HANDLE;
     VkDeviceSize counts_offset = 0;
-    if (indirect && (!ReadDirectly(as, d.indirect, d.indexed ? 20 : 16, counts_buffer, counts_offset) || counts_offset % 4)) return kNotIndirect;
+    if (indirect && (!ReadDirectly(as, d.indirect, d.indexed ? 20 : 16, counts_buffer, counts_offset) || counts_offset % 4)) return needed("its counts are not in one piece for the card");
 
     // ---- constant buffers ----
     struct Cbuf { u32 binding; VkShaderStageFlagBits stage; const ConstantBufferBinding* b; u32 bytes; };
@@ -2352,9 +2381,79 @@ bool VulkanRenderer::CopyDepth(const BlitCall& b, AddressSpace& as, std::string&
 }
 
 bool VulkanRenderer::CopyRect(const RectCopy& r, AddressSpace& as, std::string& why) {
-    if (!surfaces_.any_dirty() || !r.row_bytes || !r.rows) return false;
+    if (!r.row_bytes || !r.rows) return false;
+    if (surfaces_.any_dirty() && CopyDrawnRect(r, as, why)) return true;
+    return why.empty() && MoveRect(r, as, why);
+}
+
+// Where a side's rows are, from its address: the bytes from the first that is used to the last. (Of blocks: their rows, of one slice's layer.)
+static std::pair<u64, u64> RangeOf(const RectSide& s, u32 row_bytes, u32 rows) {
+    if (s.pitch) return {u64{s.y} * s.pitch_bytes + s.x, u64{s.y + rows - 1} * s.pitch_bytes + s.x + row_bytes};
+    const u64 line = s.bl.block_bytes() * s.bl.blocks_x(), layer = u64{s.z >> s.bl.block_depth_log2} * s.bl.blocks_y();
+    return {(layer + s.y / s.bl.block_rows()) * line, (layer + (s.y + rows - 1) / s.bl.block_rows() + 1) * line};
+}
+
+// The game's own copies between buffers, textures and targets, where one of the two is still in the graphics card's hands. (Final
+// Fantasy Resonance copies what a program has just made in each picture, and puts new texels into pictures that are being drawn to;
+// Ocarina of Time copies over pictures of other sizes. Each waited for all the work before it: 1 to 8 ms.)
+bool VulkanRenderer::MoveRect(const RectCopy& r, AddressSpace& as, std::string& why) {
+    if (!view_.available() || !dev_.caps().direct_images || !RectMover::Fits(r)) return false;
+    if (r.data && r.dst.pitch && u64{r.row_bytes} * r.rows <= 4096) return false; // (constants, that the processor will read)
+    const auto [from_lo, from_hi] = r.data ? std::pair{u64{0}, u64{r.row_bytes} * r.rows} : RangeOf(r.src, r.row_bytes, r.rows);
+    const auto [to_lo, to_hi] = RangeOf(r.dst, r.row_bytes, r.rows);
+    if (from_hi - from_lo > u64{256} << 20 || to_hi - to_lo > u64{256} << 20) return false;
+    const AddressSpace::Place in = r.data ? AddressSpace::Place{} : as.Resolve(r.src.address + from_lo, from_hi - from_lo), out = as.Resolve(r.dst.address + to_lo, to_hi - to_lo);
+    if (!out || (!r.data && (!in || in.Overlaps(out)))) return false;
+    Attach(as);
+    const u64 done = dev_.completed();
+    const bool busy = batch_in_place_ && dev_.busy(), source = !r.data && ((surfaces_.any_dirty() && !surfaces_.DirtyOver(in).empty()) || (busy && uses_.Over(in, true, done)));
+    const bool drawn = surfaces_.any_dirty() && !surfaces_.DirtyOver(out).empty();
+    if (!source && !drawn && !(busy && uses_.Over(out, false, done))) return false; // (nothing to wait for)
+    // (all of a picture from the game's memory: what was drawn there need not come back, see Overwritten)
+    if (!source && drawn && !r.dst.pitch && !r.dst.x && !r.dst.y && r.row_bytes == r.dst.bl.width_bytes && r.rows == r.dst.bl.height && r.dst.bl.depth <= 1) return false;
+    if (!mover_.Ready()) return false;
+    dev_.BeginOperation();
+    view_.BeginOperation();
+    surfaces_.BeginOperation();
+    u64 from = 0, to = 0; // the device's addresses of the first bytes
+    bool in_memory = false;
+    Device::Buffer staging;
+    if (r.data) {
+        if (!dev_.Transient(from_hi, 16, staging, why)) return false;
+        if (!staging.address) { dev_.DestroyBuffer(staging); return false; }
+        std::memcpy(staging.map, r.data, from_hi);
+        from = staging.address;
+    } else {
+        const auto reach = [&] {
+            CachedSurface* const m = surfaces_.NewestMirror(as, r.src.address + from_lo, from_hi - from_lo);
+            if (m) { surfaces_.Uses(m); from = m->mirror.address + (r.src.address + from_lo - m->address); return true; }
+            in_memory = true;
+            return surfaces_.FlushPlace(in, &as).empty() && (from = view_.Reach(as, r.src.address + from_lo, from_hi - from_lo)) != 0;
+        };
+        if (!reach()) return false;
+    }
+    CachedSurface* const over = surfaces_.NewestMirror(as, r.dst.address + to_lo, to_hi - to_lo);
+    if (over) { surfaces_.Uses(over); to = over->mirror.address + (r.dst.address + to_lo - over->address); }
+    else if (!surfaces_.FlushPlace(out, &as).empty() || !(to = view_.Reach(as, r.dst.address + to_lo, to_hi - to_lo))) { dev_.DestroyBuffer(staging); return false; }
+    if (in_memory && !(from = view_.Find(r.src.address + from_lo, from_hi - from_lo))) return false; // (the table may be new)
+    RectCopy c = r;
+    if (r.data) { c.src = RectSide{}; c.src.pitch_bytes = r.row_bytes; }
+    const bool ok = dev_.Record([&](VkCommandBuffer cmd) { mover_.Record(cmd, c, from - from_lo, to - to_lo); }, why);
+    dev_.DestroyBuffer(staging);
+    if (!ok) return false;
+    if (in_memory) { if (!batch_in_place_) uses_.Clear(); batch_in_place_ = true; NoteInPlace(in, false); }
+    if (over) {
+        over->writes_shape = r.dst.pitch ? CachedSurface::kMixed : CachedSurface::Shape(r.dst.bl);
+        if (over->address != r.dst.address) over->writes_shape = CachedSurface::kMixed;
+        surfaces_.WroteMirror(over);
+    } else CopiedTo(as, r.dst.address + to_lo, to_hi - to_lo, out);
+    ++rect_moves_;
+    return true;
+}
+
+bool VulkanRenderer::CopyDrawnRect(const RectCopy& r, AddressSpace& as, std::string& why) {
     u32 from_slice = 0, to_slice = 0;
-    CachedSurface* const src = surfaces_.FindDirty(as, r.src, r.row_bytes, r.rows, from_slice);
+    CachedSurface* const src = r.data ? nullptr : surfaces_.FindDirty(as, r.src, r.row_bytes, r.rows, from_slice);
     CachedSurface* const dst = surfaces_.FindDirty(as, r.dst, r.row_bytes, r.rows, to_slice);
     if ((!src && !dst) || (src && src == dst)) return false;
     // (the slices of a volume are layers of its image as well)
@@ -2395,7 +2494,7 @@ bool VulkanRenderer::CopyRect(const RectCopy& r, AddressSpace& as, std::string& 
         u32 row = r.row_bytes;
         read_in_place_.clear();
         const u64 span = u64{r.src.pitch_bytes} * (r.rows - 1) + r.row_bytes;
-        if (r.src.pitch && r.src.pitch_bytes >= r.row_bytes && !(r.src.pitch_bytes % bpp) && ReadInPlace(as, r.src.address, span, from, at) && !(at % bpp) && !(at % 4)) row = r.src.pitch_bytes; // (programs made them)
+        if (!r.data && r.src.pitch && r.src.pitch_bytes >= r.row_bytes && !(r.src.pitch_bytes % bpp) && ReadInPlace(as, r.src.address, span, from, at) && !(at % bpp) && !(at % 4)) row = r.src.pitch_bytes; // (programs made them)
         else {
             if (r.row_bytes == dst->width * bpp && r.rows == dst->height && dst->layers.count == 1) return false; // (all of it from the game's memory: that is the newest then, see Overwritten)
             read_in_place_.clear();
@@ -2403,7 +2502,8 @@ bool VulkanRenderer::CopyRect(const RectCopy& r, AddressSpace& as, std::string& 
             if (!dev_.Transient(u64{r.row_bytes} * r.rows, 16, staging, why)) return false;
             u8* const to = static_cast<u8*>(staging.map);
             bool ok = true;
-            if (!r.src.pitch) ok = ReadRect(as, r.src.address, r.src.bl, {r.src.x, r.src.y, r.src.z, r.row_bytes, r.rows}, to);
+            if (r.data) std::memcpy(to, r.data, u64{r.row_bytes} * r.rows);
+            else if (!r.src.pitch) ok = ReadRect(as, r.src.address, r.src.bl, {r.src.x, r.src.y, r.src.z, r.row_bytes, r.rows}, to);
             else if (r.src.pitch_bytes == r.row_bytes) ok = as.Read(r.src.address, to, u64{r.row_bytes} * r.rows);
             else for (u32 y = 0; y < r.rows && ok; ++y) ok = as.Read(r.src.address + u64{y} * r.src.pitch_bytes, to + u64{y} * r.row_bytes, r.row_bytes);
             if (!ok || !dst->dirty) return false; // (reading wrote it back: they share memory)

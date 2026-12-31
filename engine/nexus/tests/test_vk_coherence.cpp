@@ -49,7 +49,7 @@ struct Rig {
         if (swap) for (u64 at = 0; at < kSize; at += swap) as->Map(mem, kCpu + (at ^ swap), swap, 0x1000, 0, true, kGpu + at);
         else as->Map(mem, kCpu, kSize, 0x20000, 0, true, kGpu);
         ch.address_space = as;
-        ch.classes = {0xB197, 0xB1C0, 0xB0B5, 0x902D};
+        ch.classes = {0xB197, 0xB1C0, 0xB0B5, 0x902D, 0xA140};
         gpu.AddChannel(&ch);
         gpu.clock_ns = [] { return u64{1}; };
         gpu.renderer = r;
@@ -119,7 +119,7 @@ int main(int argc, char** argv) {
     auto dev = vk::Device::Create({}, why);
     if (!dev) { std::printf("skipped: no Vulkan device (%s)\n", why.c_str()); return 77; }
     int bad_rounds = 0;
-    u64 done[12] = {};
+    u64 done[12] = {}, moves = 0, drawn = 0;
     const auto program = CopyProgram();
     for (int round = 0; round < rounds; ++round) {
         const u32 seed = first + static_cast<u32>(round);
@@ -275,11 +275,14 @@ int main(int argc, char** argv) {
                 r.Inc(4, 0x0400, {u32(a.at >> 32), u32(a.at), u32(b.at >> 32), u32(b.at), a.w * a.bpp, b.w * b.bpp, row, rows});
                 r.Inc(4, 0x070C, {b.bl.block_height_log2 << 4 | b.bl.block_depth_log2 << 8 | 1u << 12, b.w * b.bpp, b.h, b.d, to.z, to.y << 16 | to.x});
                 r.Inc(4, 0x0728, {a.bl.block_height_log2 << 4 | a.bl.block_depth_log2 << 8 | 1u << 12, a.w * a.bpp, a.h, a.d, from.z, from.y << 16 | from.x});
-                r.Inc(4, 0x0300, {2u | 1u << 2 | 1u << 9});
+                const u32 as_rows = below(4); // 1: the source is in rows, 2: the destination, 3: both
+                const auto from_at = [&](u32 x, u32 y) { return as_rows & 1 ? u64{y} * (a.w * a.bpp) + x : a.bl.Offset(from.x + x, from.y + y, from.z); };
+                const auto to_at = [&](u32 x, u32 y) { return as_rows & 2 ? u64{y} * (b.w * b.bpp) + x : b.bl.Offset(to.x + x, to.y + y, to.z); };
+                r.Inc(4, 0x0300, {2u | 1u << 2 | 1u << 9 | (as_rows & 1) << 7 | (as_rows >> 1) << 8});
                 std::vector<u8> t(u64{row} * rows);
-                for (u32 y = 0; y < rows; ++y) for (u32 x = 0; x < row; ++x) t[u64{y} * row + x] = *r.Model(a.at + a.bl.Offset(from.x + x, from.y + y, from.z));
-                for (u32 y = 0; y < rows; ++y) for (u32 x = 0; x < row; ++x) *r.Model(b.at + b.bl.Offset(to.x + x, to.y + y, to.z)) = t[u64{y} * row + x];
-                std::snprintf(line, sizeof line, "a copy: %u (%u,%u,%u) -> %u (%u,%u,%u), %u bytes x %u", ia, from.x, from.y, from.z, ib, to.x, to.y, to.z, row, rows);
+                for (u32 y = 0; y < rows; ++y) for (u32 x = 0; x < row; ++x) t[u64{y} * row + x] = *r.Model(a.at + from_at(x, y));
+                for (u32 y = 0; y < rows; ++y) for (u32 x = 0; x < row; ++x) *r.Model(b.at + to_at(x, y)) = t[u64{y} * row + x];
+                std::snprintf(line, sizeof line, "a copy: %u (%u,%u,%u) -> %u (%u,%u,%u), %u bytes x %u, rows %u", ia, from.x, from.y, from.z, ib, to.x, to.y, to.z, row, rows, as_rows);
             } else if (op == 9 && below(2)) { // the 2D engine, as large as it is
                 if (a.bpp != b.bpp || a.bl.block_depth_log2 || b.bl.block_depth_log2 || !apart(a, b)) continue;
                 const u32 w = 1 + below(std::min(a.w, b.w)), h = 1 + below(std::min(a.h, b.h));
@@ -293,6 +296,22 @@ int main(int argc, char** argv) {
                 r.Inc(3, 0x8DC, {from.y});
                 both(b, to, of(a, from, w, h, 1).data(), w, h, 1);
                 std::snprintf(line, sizeof line, "a blit: %u (%u,%u) -> %u (%u,%u), %u x %u", ia, from.x, from.y, ib, to.x, to.y, w, h);
+            } else if (op == 9 && below(3) == 0) { // texels that come with the commands
+                const bool pitch = below(3) == 0;
+                const u32 unit = below(3) ? 4 : 1, row = std::max(unit, (1 + below(std::min(a.w * a.bpp, 128u))) / unit * unit), rows = 1 + below(std::min(a.h, 24u));
+                const Box to{below(a.w * a.bpp - row + 1) / unit * unit, below(a.h - rows + 1), below(a.d)};
+                std::vector<u32> v((row * rows + 3) / 4);
+                for (u32& w : v) w = rng();
+                const u32 apart_by = pitch ? row + below(3) * 4 : 0;
+                if (pitch && u64{apart_by} * rows + row > a.bl.used()) continue;
+                r.Inc(4, 0x000, {0xA140});
+                r.Inc(4, 0x0180, {row, rows, u32(a.at >> 32), u32(a.at), apart_by, a.bl.block_height_log2 << 4 | a.bl.block_depth_log2 << 8, a.w * a.bpp, a.h, a.d, to.z, to.x, to.y});
+                r.Inc(4, 0x01B0, {pitch ? 1u : 0u});
+                for (size_t k = 0; k < v.size(); ++k) r.Inc(4, 0x01B4, {v[k]});
+                r.Inc(4, 0x000, {0xB0B5});
+                const u8* const bytes = reinterpret_cast<const u8*>(v.data());
+                for (u32 y = 0; y < rows; ++y) for (u32 x = 0; x < row; ++x) *r.Model(a.at + (pitch ? u64{y} * apart_by + x : a.bl.Offset(to.x + x, to.y + y, to.z))) = bytes[y * row + x];
+                std::snprintf(line, sizeof line, "with the commands: %u (%u,%u,%u), %u bytes x %u%s", ia, to.x, to.y, to.z, row, rows, pitch ? ", in rows" : "");
             } else { // the copy engine, a run of bytes
                 const u64 n = 4 + below(static_cast<u32>(std::min(a.bl.used(), b.bl.used()) - 4)) / 4 * 4;
                 if (!apart(a, b)) continue;
@@ -307,6 +326,8 @@ int main(int argc, char** argv) {
             if (look_each && fault.empty()) { if (!wait()) fault = "not done: " + gap; else look("looked at"); }
             if (fault.empty() && below(3) == 0 && !r.Submit(gap)) fault = "not done: " + gap;
         }
+        moves += renderer.rect_moves();
+        drawn += renderer.rect_copies();
         if (fault.empty() && !wait()) fault = "not done: " + gap;
         if (fault.empty()) look("at the end");
         if (!fault.empty()) {
@@ -316,7 +337,7 @@ int main(int argc, char** argv) {
             if (say) break;
         }
     }
-    std::printf("coherence: %d rounds, %d wrong; by the processor %llu, read %llu, programs %llu, clears %llu, copies %llu, runs %llu\n", rounds, bad_rounds, (unsigned long long)done[0], (unsigned long long)done[1],
-                (unsigned long long)(done[2] + done[3] + done[4] + done[5]), (unsigned long long)(done[6] + done[7]), (unsigned long long)done[8], (unsigned long long)done[9]);
+    std::printf("coherence: %d rounds, %d wrong; by the processor %llu, read %llu, programs %llu, clears %llu, copies %llu, runs %llu; on the card %llu and %llu\n", rounds, bad_rounds, (unsigned long long)done[0], (unsigned long long)done[1],
+                (unsigned long long)(done[2] + done[3] + done[4] + done[5]), (unsigned long long)(done[6] + done[7]), (unsigned long long)done[8], (unsigned long long)done[9], (unsigned long long)drawn, (unsigned long long)moves);
     return bad_rounds != 0;
 }

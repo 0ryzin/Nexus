@@ -622,7 +622,8 @@ bool Device::Kept(VkDeviceSize size, Buffer& out, std::string& why) {
 bool Device::Transient(VkDeviceSize size, VkDeviceSize align, Buffer& out, std::string& why) {
     out = Buffer{};
     const VkBufferUsageFlags usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
-                                     VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+                                     VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                     (caps_.buffer_device_address ? VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0);
     if (size > kChunk / 2) return CreateBuffer(size, usage, true, out, why); // its own
     VkDeviceSize at = chunks_.used.empty() ? kChunk : (chunk_used_ + align - 1) / align * align;
     if (at + size > kChunk) {
@@ -635,6 +636,7 @@ bool Device::Transient(VkDeviceSize size, VkDeviceSize align, Buffer& out, std::
     out = chunks_.used.back();
     out.map = static_cast<u8*>(out.map) + at;
     out.offset = at;
+    if (out.address) out.address += at;
     out.size = size;
     out.transient = true;
     chunk_used_ = at + size;

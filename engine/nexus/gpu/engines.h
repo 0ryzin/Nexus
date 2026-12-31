@@ -69,6 +69,7 @@ public:
 
 private:
     Exec Flush(const std::array<u32, 0x1000>& regs, Ctx& ctx);
+    Exec Finish(const std::array<u32, 0x1000>& regs, Ctx& ctx); // what is done when the bytes are there
     std::vector<u8> data_;
     u64 expected_ = 0;
     bool active_ = false;

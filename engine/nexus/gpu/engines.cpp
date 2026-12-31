@@ -248,7 +248,16 @@ Exec InlineToMemory::Flush(const std::array<u32, 0x1000>& regs, Ctx& c) {
     const u32 launch = R(0x1B0);
     const u32 line = R(0x180), lines = R(0x184);
     const u64 dst = (u64{R(0x188) & 0xFF} << 32) | R(0x18C);
+    std::string why;
+    RectCopy r;
+    r.dst.address = dst;
+    r.row_bytes = line;
+    r.rows = lines;
+    r.data = data_.data();
     if (Bits(launch, 0, 0)) { // pitch
+        r.dst.pitch_bytes = R(0x190);
+        if (c.gpu.renderer && (lines == 1 || R(0x190) >= line) && c.gpu.renderer->CopyRect(r, c.as, why)) return Finish(regs, c);
+        if (!why.empty()) return c.Gap("inline-to-memory: " + why);
         for (u32 y = 0; y < lines; ++y)
             if (!c.as.Write(dst + u64{y} * R(0x190), data_.data() + u64{y} * line, line))
                 return c.Gap("GPU channel error: inline-to-memory write to unmapped GPU address " + Hex(dst + u64{y} * R(0x190)));
@@ -262,8 +271,20 @@ Exec InlineToMemory::Flush(const std::array<u32, 0x1000>& regs, Ctx& c) {
         s.block_height_log2 = Bits(bs, 7, 4);
         s.block_depth_log2 = Bits(bs, 11, 8);
         const u32 x0 = R(0x1A8), y0 = R(0x1AC), z = R(0x1A4);
+        r.dst.pitch = false;
+        r.dst.bl = s;
+        r.dst.x = x0; r.dst.y = y0; r.dst.z = z;
+        if (c.gpu.renderer && c.gpu.renderer->CopyRect(r, c.as, why)) return Finish(regs, c);
+        if (!why.empty()) return c.Gap("inline-to-memory: " + why);
+        if (c.gpu.renderer && !x0 && !y0 && !z && line == s.width_bytes && lines == s.height) c.gpu.renderer->Overwritten(c.as, dst, line, lines);
         if (!WriteRect(c.as, dst, s, {x0, y0, z, line, lines}, data_.data())) return c.Gap("GPU channel error: inline-to-memory write to unmapped GPU memory (surface " + Hex(dst) + ")");
     }
+    return Finish(regs, c);
+}
+
+Exec InlineToMemory::Finish(const std::array<u32, 0x1000>& regs, Ctx& c) {
+    auto R = [&](u32 m) { return regs[m / 4]; };
+    const u32 launch = R(0x1B0);
     // completion: 0 flush disabled, 1 flush only, 2 release the semaphore at SET_I2M_SEMAPHORE_A/B/C
     const u32 completion = Bits(launch, 5, 4);
     if (completion == 2) {
@@ -1100,7 +1121,7 @@ private:
             pending_ = true;
             pending_macro_ = j;
             params_ = fixed;
-            return no("the renderer needs them");
+            return no(std::string("the renderer needs them: ") + c.gpu.renderer->why_counts);
         }
         // What the macro leaves in the registers for the first ones: read when a later draw is made with it after all.
         left_at_ = 0;
@@ -2067,6 +2088,8 @@ private:
             dst.base = (u64{R(0x408) & 0xFF} << 32) | R(0x40C);
             src.pitch_bytes = R(0x410);
             dst.pitch_bytes = R(0x414);
+            bool plain = !remap || nsrc == ndst; // each element as it is
+            for (u32 i = 0; remap && i < ndst; ++i) plain &= Bits(rc, 4 * i + 2, 4 * i) == i;
             // (a single line has no layout: it is a run of addresses, see below)
             if (multi && !Bits(v, 7, 7) && !BlockSurface(src, R(0x728), R(0x72C), R(0x730), R(0x734), R(0x738), ampere_ ? src_origin_ : Origin(R(0x73C)), src_unit, c)) return c.left_out ? Exec::Done : Exec::Stop;
             if (multi && !Bits(v, 8, 8) && !BlockSurface(dst, R(0x70C), R(0x710), R(0x714), R(0x718), R(0x71C), ampere_ ? dst_origin_ : Origin(R(0x720)), dst_unit, c)) return c.left_out ? Exec::Done : Exec::Stop;
@@ -2091,7 +2114,7 @@ private:
                 if (!(from ? c.as.Write(dst.base, buf.data(), count) : pieces(dst.base, true))) return c.Gap("GPU channel error: copy to unmapped GPU address " + Hex(dst.base));
             } else if (!remap && c.gpu.renderer && src.pitch && dst.pitch && (lines == 1 || (src.pitch_bytes == dst.pitch_bytes && src.pitch_bytes == count)) &&
                        c.gpu.renderer->CopyBytes(src.Address(0, 0), dst.Address(0, 0), u64{count} * lines, c.as)) { // data that programs on the graphics card make: there
-            } else if (std::string why; !remap && multi && c.gpu.renderer && (!src.pitch || !dst.pitch) && c.gpu.renderer->CopyRect({Side(src), Side(dst), count, lines}, c.as, why)) {
+            } else if (std::string why; plain && multi && c.gpu.renderer && c.gpu.renderer->CopyRect({Side(src), Side(dst), count * src_unit, lines}, c.as, why)) {
             } else {
             if (!why.empty()) return c.Gap("copy: " + why);
             // block-linear sides are read and written as a whole, the lines between them one after the other

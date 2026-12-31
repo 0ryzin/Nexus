@@ -106,7 +106,11 @@ struct RectSide {
     BlockLinear bl;
     u32 x = 0, y = 0, z = 0;
 };
-struct RectCopy { RectSide src, dst; u32 row_bytes = 0, rows = 0; };
+struct RectCopy {
+    RectSide src, dst;
+    u32 row_bytes = 0, rows = 0;
+    const u8* data = nullptr; // the rows, one right after the other, in place of `src`: they came with the commands
+};
 
 // SET_REPORT_SEMAPHORE_D: a counter (or, REPORT NONE, the payload) with the time, written to guest memory
 // when the work before it has run.
@@ -179,7 +183,9 @@ public:
     // processor would wait. And whether the card can take a draw's counts from there; what Draw answers when it cannot take this one.
     virtual bool OnTheCard(AddressSpace& as, u64 address, u64 size) { (void)as; (void)address; (void)size; return false; }
     static constexpr const char* kNotIndirect = "its counts are needed here";
-    // Between a picture that is newer on the graphics card and other memory, or two of them, there: false when that is not so, or not possible.
+    const char* why_counts = ""; // what for
+    // Between a picture that is newer on the graphics card and other memory, or two of them, or memory that work there still writes or
+    // uses: there. False when none of that is so, or not possible: the caller copies.
     virtual bool CopyRect(const RectCopy& r, AddressSpace& as, std::string& why) { (void)r; (void)as; (void)why; return false; }
     virtual bool CopyBytes(u64 from, u64 to, u64 size, AddressSpace&) { (void)from; (void)to; (void)size; return false; }
     // The caller is about to write every texel of a picture there: what the renderer has of it need not go to guest memory first.

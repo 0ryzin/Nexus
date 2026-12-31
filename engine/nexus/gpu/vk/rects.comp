@@ -1,0 +1,37 @@
+#version 460
+// SPDX-License-Identifier: GPL-3.0-or-later
+// A rectangle of bytes from one place in memory to another, each in rows or in the guest's blocks (gpu/vk/rect_mover.h), in words.
+// Original NEXUS code.
+// rects_spv.inc is this file: glslangValidator -V --target-env vulkan1.2 rects.comp --vn kRectsSpv -o rects_spv.inc
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in; // 64 bytes of 8 rows
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[]; };
+struct Side {
+    uint x, y, z;      // the first byte, row and slice
+    uint blocks_x;     // a row of blocks; or the bytes from one row to the next
+    uint slice_blocks; // blocks in a layer of blocks
+    uint shifts;       // bits 0..7, 8..15: the logarithms of a block's height in GOBs and its depth in slices; 16: rows, no blocks
+};
+layout(push_constant) uniform Copy {
+    uint64_t from, to;
+    Side a, b;
+    uint row, rows;    // bytes, rows
+    uint desktop;      // the desktop's GOBs (gpu/block_linear.h)
+} c;
+uint64_t Place(Side s, uint px, uint py) {
+    const uint x = s.x + px, y = s.y + py;
+    if ((s.shifts & 0x10000) != 0) return uint64_t(y) * s.blocks_x + x;
+    const uint bh = s.shifts & 0xFF, bd = s.shifts >> 8 & 0xFF;
+    const uint in_y = y & ((8u << bh) - 1), in_z = s.z & ((1u << bd) - 1);
+    const uint64_t block = uint64_t(s.z >> bd) * s.slice_blocks + uint64_t(y >> (3 + bh)) * s.blocks_x + (x >> 6);
+    const uint gob = (in_z << bh) + (in_y >> 3), gy = y & 7;
+    const uint cell = c.desktop != 0 ? (x >> 5 & 1) * 256 + (gy >> 2) * 128 + (x >> 4 & 1) * 64 + (gy >> 1 & 1) * 32 + (gy & 1) * 16
+                                     : (x >> 5 & 1) * 256 + (gy >> 1) * 64 + (x >> 4 & 1) * 32 + (gy & 1) * 16;
+    return (block << (9 + bh + bd)) + gob * 512 + cell + (x & 15);
+}
+void main() {
+    const uint x = gl_GlobalInvocationID.x * 4, y = gl_GlobalInvocationID.y;
+    if (x >= c.row || y >= c.rows) return;
+    Words(c.to + Place(c.b, x, y)).w[0] = Words(c.from + Place(c.a, x, y)).w[0];
+}

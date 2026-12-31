@@ -33,6 +33,7 @@
 #include "gpu/vk/stream_cache.h"
 #include "gpu/vk/textures.h"
 #include "gpu/vk/texture_pool.h"
+#include "gpu/vk/rect_mover.h"
 #include "gpu/vk/tiler.h"
 #include "gpu/vk/scene_log.h"
 
@@ -91,6 +92,7 @@ public:
     void Mark(AddressSpace& as, u64 gpu_addr, u64 size, MemoryStamp& stamp) override;
     bool CopyRect(const RectCopy& r, AddressSpace& as, std::string& why) override;
     u64 rect_copies() const { return rect_copies_; }
+    u64 rect_moves() const { return rect_moves_; }
     bool OnTheCard(AddressSpace& as, u64 address, u64 size) override;
     bool SameCode(AddressSpace& as, u64 gpu_addr, const std::vector<u8>& code, MemoryStamp& stamp) override;
     bool Same(AddressSpace& as, u64 gpu_addr, u64 size, MemoryStamp& stamp) override;
@@ -146,7 +148,10 @@ private:
     // well, instead of waiting for that work to copy them. False: the usual way.
     bool CopyDepth(const BlitCall& b, AddressSpace& as, std::string& why); // a depth target as it is, to another one
     u64 rect_copies_ = 0;
+    bool CopyDrawnRect(const RectCopy& r, AddressSpace& as, std::string& why); // from or into the image of a target
+    bool MoveRect(const RectCopy& r, AddressSpace& as, std::string& why);      // between memory that the graphics card writes or uses
     void CopiedTo(AddressSpace& as, u64 to, u64 size, const AddressSpace::Place& out);
+    static u64 Mapped(const AddressSpace& as, u64 address, u64 limit);
     bool ReadDirectly(AddressSpace& as, u64 address, u64 size, VkBuffer& buffer, VkDeviceSize& offset); // by the device, wherever the newest bytes are
     bool ReadInPlace(AddressSpace& as, u64 address, u64 size, VkBuffer& buffer, VkDeviceSize& offset);
     // Storage images in the graphics card's memory (SurfaceCache::Mirror): their records get its addresses. For all programs
@@ -211,6 +216,8 @@ private:
     Device& dev_;
     GuestMemoryView view_;
     Tiler tiler_{dev_, view_};
+    RectMover mover_{dev_};
+    u64 rect_moves_ = 0;
     SceneLog scene_{dev_};
     std::map<u64, u32> tables_; // LogTable: how often each program's volumes were told
     // A table of colours that came out as one colour is worked out on the processor (gpu/vk/table_run.h).

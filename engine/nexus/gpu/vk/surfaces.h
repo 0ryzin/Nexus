@@ -229,6 +229,7 @@ public:
     // `by_device`: the device copies what is in guest memory, whoever wrote it (it could as well have used it there).
     std::string Mirror(AddressSpace& as, u64 address, u64 size, CachedSurface*& out, bool by_device = false);
     void WroteMirror(CachedSurface* s);
+    void Uses(CachedSurface* mirror) { mirror->last_use = serial_; } // this operation: it stays
     // The mirror that alone has the newest bytes of a piece of guest memory, or null: they are in guest memory, or in an image.
     CachedSurface* NewestMirror(const AddressSpace& as, u64 address, u64 size) const;
     // Whether anything but mirrors is newer than guest memory over a place.
