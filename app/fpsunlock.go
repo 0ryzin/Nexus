@@ -67,6 +67,17 @@ func (a *App) FPSView(key string) (FPSView, error) {
 	def := FPSChoice{Value: "", Label: "Game default", Status: "supported", Note: "The game's own frame rate. Always safe."}
 	steamDeck := isSteamDeckHW(a.DetectHardware(false))
 	switch {
+	case titleIs(g, fpsOcarinaTitle) && a.Emu != nil && a.Emu.Builds.independentSelected():
+		// NEXUS's own engine has no patches of its own: what is in the game's file counts (a mod packed into it runs as it is there).
+		v.Status = "experimental"
+		v.Summary = "NEXUS’s own engine runs the game as your file has it, a frame-rate mod that is packed into it included, and lets it make as many pictures a second as you choose here. Without such a mod the game runs too fast above 60 and too slow below."
+		v.Choices = []FPSChoice{def,
+			{Value: "30", Label: "30 fps", Status: "experimental", Note: "Needs a frame-rate mod in the game's file."},
+			{Value: "60", Label: "60 fps", Status: "supported"},
+			{Value: "90", Label: "90 fps", Status: "experimental", Note: "Needs a frame-rate mod in the game's file."},
+			{Value: "120", Label: "120 fps", Status: "experimental", Note: "As 90."},
+			{Value: "max", Label: "Uncapped (240 fps, the engine's highest)", Status: "experimental", Note: "As 90; frame pacing depends on your display."},
+		}
 	case titleIs(g, fpsOcarinaTitle):
 		mods, _ := a.Content.ModsView(key)
 		var unlock *ModDetail
@@ -199,6 +210,7 @@ func (e *Emulator) applyFPS(ini *IniFile, g *Game) {
 		}
 		if _, err := strconv.Atoi(n); err == nil {
 			set("nx2_frame_rate_limit", n)
+			set("nexus_refresh_rate", n) // NEXUS's own engine: this game only (its other Switch 2 games keep 60)
 		}
 	case titleIs(g, fpsMKWTitle):
 		set("mkw_30fps", strconv.FormatBool(v.Current == "30"))

@@ -416,7 +416,7 @@ private:
         if (ticking_) return;
         ticking_ = true;
         const u32 percent = std::clamp(s_->cfg->speed_percent, 10u, 1000u);
-        kernel.AddHostTimer(19'200'000ull / 60 * 100 / percent, [w = weak_from_this(), this, k = &kernel] {
+        kernel.AddHostTimer(19'200'000ull * 100 / percent / std::clamp(s_->cfg->refresh_rate, 30u, 240u), [w = weak_from_this(), this, k = &kernel] {
             const auto alive = w.lock();
             if (!alive) return;
             for (u32 i = 0; i < kSlots; ++i) if (vsync_[i]) k->SignalEvent(*events_[i]);

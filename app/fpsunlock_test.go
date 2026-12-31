@@ -45,6 +45,9 @@ func TestFPSUnlock(t *testing.T) {
 	if got := iget(ini, "Renderer", "nx2_frame_rate_limit"); got != "120" {
 		t.Fatalf("oot limit %q", got)
 	}
+	if got := iget(ini, "Renderer", "nexus_refresh_rate"); got != "120" { // (NEXUS's own engine)
+		t.Fatalf("oot rate of the own engine %q", got)
+	}
 	// FPS Unlock off: nothing but the default, and the stored choice is not applied
 	if err := app.Content.SetModEnabled(oot, fpsUnlockMod, false); err != nil {
 		t.Fatal(err)

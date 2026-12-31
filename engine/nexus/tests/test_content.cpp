@@ -423,6 +423,9 @@ static void ConsoleSettings() {
     CHECK(!s.mono && !s.muted && !s.silent, "stereo, with sound");
     s = horizon::ReadConsoleSettings("[System]\nsound_index=0\n[Audio]\naudio_muted=true\noutput_engine=3\n", c);
     CHECK(s.mono && s.muted && s.silent, "mono, muted, no device");
+    CHECK(c.refresh_rate == 60, "the display's rate, when nothing is said");
+    horizon::ReadConsoleSettings("[Renderer]\nnexus_refresh_rate=120\n", c);
+    CHECK(c.refresh_rate == 120, "the user's rate");
     horizon::ReadConsoleSettings("[Core]\nuse_speed_limit=false\nspeed_limit=50\n", c);
     CHECK(c.speed_percent == 1000, "no limit");
 }

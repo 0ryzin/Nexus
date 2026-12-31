@@ -276,6 +276,8 @@ ConsoleSettings ReadConsoleSettings(const std::string& ini, HostConfig& cfg) {
     cfg.language = kLanguages[number("[System]/language_index", kLanguageCount - 1, 1)];
     static constexpr i32 kRegions[7] = {0, 1, 2, 3, 5, 4, 4}; // Japan, USA, Europe, Australia, China, Korea, Taiwan
     cfg.region = kRegions[number("[System]/region_index", 6, 1)];
+    // The user's choice for this one game (app/fpsunlock.go), whose own step has to follow the time that passes: a frame-rate mod does that.
+    cfg.refresh_rate = std::clamp(number("[Renderer]/nexus_refresh_rate", 240, 60), 30u, 240u);
     ConsoleSettings s;
     cfg.speed_percent = number("[Core]/use_speed_limit", 1, 1) ? std::max(10u, number("[Core]/speed_limit", 1000, 100)) : 1000;
     s.vsync = number("[Renderer]/use_vsync", 3, s.vsync);

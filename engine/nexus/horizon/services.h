@@ -88,6 +88,7 @@ struct HostConfig {
     std::string language = "en-US"; // set / am GetDesiredLanguage
     i32 region = 1;                 // set GetRegionCode: 0 Japan, 1 USA, 2 Europe, 3 Australia, 4 HK/TW/KR, 5 China
     std::string time_zone;          // where the console is ("Europe/London"); "": where the computer is
+    u32 refresh_rate = 60;          // the Switch 2's display: pictures a second at most, each of which starts one of the game's own frames (30 to 240)
     u32 speed_percent = 100;        // the display refreshes this much faster than 60 Hz (10 to 1000), and with it most games run
     bool docked = false;            // am GetOperationMode / apm GetPerformanceMode
     // the one user account: id (two u64 halves, never all zero) and nickname
