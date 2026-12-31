@@ -855,6 +855,8 @@ std::string SurfaceCache::WriteInPlace(AddressSpace& as, std::vector<CachedSurfa
                 GlobalBarrier(f, cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
             }
             if (parts.empty()) return;
+            // (the scratch buffer may still be read by the copy into a texture just before)
+            GlobalBarrier(f, cmd, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
             for (CachedSurface* s : mine) {
                 if (s->raw) continue;
                 const VkImageLayout at = AttachmentLayout(*s);
@@ -1145,15 +1147,30 @@ std::string SurfaceCache::Mirror(AddressSpace& as, u64 address, u64 size, Cached
 }
 
 void SurfaceCache::WroteMirror(CachedSurface* s) {
+    s->shape = !s->dirty || s->shape == s->writes_shape ? s->writes_shape : CachedSurface::kMixed;
     MarkDirty(s);
     s->AnyPlace([&](const AddressSpace::Place& p) { in_place.Add(p); return false; }); // (copies made of it are older now)
 }
 
-std::string SurfaceCache::Supersede(AddressSpace& as, const AddressSpace::Place& p) {
+// Whether the image of a surface has all that its memory can hold: a volume of which only some slices are the target, or layers with other
+// levels between them, leave bytes that are nobody's but the memory's. `rows`: and nothing beside the ends of its rows and below them.
+static bool HasAll(const CachedSurface& s, bool rows) {
+    const BlockLinear& b = s.is_depth ? s.depth.bl : s.color.bl;
+    if (s.layers.volume && (s.layers.first_slice || s.layers.count < b.depth)) return false;
+    if (s.layers.chunks() > 1 && s.layers.stride != s.chunk_bytes) return false;
+    if (!rows) return true;
+    if (!s.is_depth && s.color.pitch) return s.width * s.color.bpp == s.color.pitch_bytes;
+    return b.width_bytes == u64{b.blocks_x()} * 64 && b.height == b.blocks_y() << (3 + b.block_height_log2) && (!s.layers.volume || !(b.depth % b.block_slices()));
+}
+
+std::string SurfaceCache::Supersede(AddressSpace& as, const CachedSurface& by) {
+    const AddressSpace::Place& p = by.place;
     std::vector<CachedSurface*> others;
     for (CachedSurface* s : DirtyOver(p)) {
         if (!s->raw) continue;
-        if (p && s->place && s->place.memory == p.memory && s->place.lo >= p.lo && s->place.hi <= p.hi) { Clean(s); s->known = false; }
+        const bool inside = p && s->place && s->place.memory == p.memory && s->place.lo >= p.lo && s->place.hi <= p.hi;
+        const bool same = s->address == by.address && s->shape == CachedSurface::Shape(by.is_depth ? by.depth.bl : by.color.bl);
+        if (inside && HasAll(by, !same)) { Clean(s); s->known = false; }
         else others.push_back(s);
     }
     if (others.empty()) return {};
@@ -1217,7 +1234,7 @@ std::string SurfaceSet::Acquire(AddressSpace& as, VkRenderPass render_pass) {
         if (s->known && cache_.DirtyOver(s->place).empty() && cache_.Unchanged(as, s->address, s->bytes, s->place, s->stamp, s->is_depth || !s->color.pitch)) { cache_.CountWatched(); continue; }
         if (const CachedSurface* m = cache_.NewestMirror(as, s->address, s->bytes); m && cache_.Tiled(*s) && scratch_bytes_ + PackedBytes(*s) <= Tiler::kMost) { // a program wrote it, into the graphics card's memory
             s->device_address = m->mirror.address + (s->address - m->address);
-            if (std::string e = cache_.Supersede(as, s->place); !e.empty()) return e;
+            if (std::string e = cache_.Supersede(as, *s); !e.empty()) return e;
             cache_.Stamp(as, s->address, s->bytes, s->stamp);
             cache_.CountCompare(true);
             s->shadow.clear();

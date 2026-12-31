@@ -200,7 +200,7 @@ bool LayoutTexture(const TextureHeader& h, const TextureStorage& s, TextureLayou
         } else {
             l.block_linear = true;
             l.bl = BlockLinear{l.width_el * s.bytes, l.height_el, l.depth, AutoBlockHeight(h.block_height_log2, l.height_el),
-                               AutoBlockDepth(h.block_depth_log2, l.depth)};
+                               levels == 1 ? h.block_depth_log2 : AutoBlockDepth(h.block_depth_log2, l.depth)}; // (a volume with one level keeps its blocks' depth: found in Lichii's texture_cache/util.cpp)
             l.bytes = l.bl.size();
             if (i == 0) block0 = l.bl.block_bytes();
         }

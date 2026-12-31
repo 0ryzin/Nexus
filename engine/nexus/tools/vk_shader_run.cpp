@@ -19,6 +19,8 @@
 #include <string>
 #include <vector>
 
+#include "gpu/vk/global_pages.h"
+
 namespace {
 
 #define VK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { std::fprintf(stderr, "%s failed: %d (line %d)\n", #x, r_, __LINE__); std::exit(2); } } while (0)
@@ -208,18 +210,16 @@ int main(int argc, char** argv) {
     // guest global memory: 64 words at kGlobalBase, then 64 scratch words for unmapped accesses
     constexpr uint64_t kGlobalBase = 0x0000000123400000ull;
     constexpr uint32_t kGlobalWords = 64;
-    Buffer gmem = MakeBuffer(2 * kGlobalWords * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, true);
+    constexpr uint32_t kPage = 4096, kScratch = 16384; // (programs find memory by pages; the scratch area also takes the addresses that had none)
+    Buffer gmem = MakeBuffer(kPage + kScratch, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, true);
+    std::memset(gmem.map, 0, kPage + kScratch);
     VkBufferDeviceAddressInfo bda{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
     bda.buffer = gmem.buffer;
     const VkDeviceAddress gaddr = vkGetBufferDeviceAddress(g_dev, &bda);
-    Buffer table = MakeBuffer(16 + 8 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT); // the renderer's table layout (gpu/vk/global_memory.h)
-    {
-        uint32_t* h = static_cast<uint32_t*>(table.map);
-        h[0] = 1;
-        uint64_t* e = reinterpret_cast<uint64_t*>(static_cast<char*>(table.map) + 16);
-        e[0] = gaddr + kGlobalWords * 4; // scratch
-        e[1] = kGlobalBase; e[2] = kGlobalWords * 4; e[3] = gaddr;
-    }
+    nexus::gpu::vk::PageTable pages; // the renderer's
+    pages.Set(gaddr + kPage, {{kGlobalBase, kPage, gaddr}});
+    Buffer table = MakeBuffer(static_cast<uint32_t>(pages.bytes()), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    std::memcpy(table.map, pages.data(), pages.bytes());
 
     int run = 0, mismatched = 0, reported = 0;
     long not_compared = 0;
@@ -238,7 +238,7 @@ int main(int argc, char** argv) {
         const uint32_t* expect = data + 265 + 128;
         const uint32_t* defined = expect + 265; // 0 exact, 1 any NaN, 2 not defined (not compared)
         const uint32_t* gm = defined + 265;      // global memory: initial, expected, defined
-        std::memset(gmem.map, 0, 2 * kGlobalWords * 4);
+        std::memset(gmem.map, 0, kPage);
         if (has_global) std::memcpy(gmem.map, gm, kGlobalWords * 4);
 
         VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};

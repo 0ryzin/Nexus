@@ -197,6 +197,10 @@ struct CachedSurface {
     bool raw = false;
     bool buffer = false; // it was used as a buffer: pointers of unknown reach can go there as well (InPlaceWrites::Add, `rows`)
     DevicePool::Piece mirror;
+    // What programs wrote into it since it became dirty: one picture (its layout), or kMixed. Beside the rows of a picture is nothing of it.
+    static constexpr u64 kMixed = ~u64{0};
+    u64 shape = kMixed, writes_shape = kMixed;
+    static u64 Shape(const BlockLinear& b) { return u64{b.width_bytes} | u64{b.height} << 24 | u64{b.depth} << 40 | u64{b.block_height_log2} << 54 | u64{b.block_depth_log2} << 58; }
     VkDeviceSize staging_offset = 0, stencil_offset = 0;
 };
 
@@ -229,8 +233,9 @@ public:
     CachedSurface* NewestMirror(const AddressSpace& as, u64 address, u64 size) const;
     // Whether anything but mirrors is newer than guest memory over a place.
     bool OnlyMirrors(const AddressSpace::Place& p) const { if (!MaybeDirty(p)) return true; const auto over = DirtyOver(p); return std::all_of(over.begin(), over.end(), [](const CachedSurface* s) { return s->raw; }); }
-    // A target is about to become the newest of all of `p`: mirrors inside it are void, others go back to guest memory first.
-    std::string Supersede(AddressSpace& as, const AddressSpace::Place& p);
+    // A target is about to become the newest of all of its memory: mirrors that have nothing but what is in its image are void, others go back
+    // to guest memory first.
+    std::string Supersede(AddressSpace& as, const CachedSurface& by);
     u64 mirrored = 0, mirror_uploads = 0; // uses of mirrors; how often one was filled
     // Writes back the dirty surfaces of `as` that overlap [lo, hi) (all of them by default).
     std::string Flush(AddressSpace& as, u64 lo = 0, u64 hi = ~u64{0});

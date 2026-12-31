@@ -652,21 +652,22 @@ void VulkanRenderer::FillHints(const shader::CompiledShader& sh, const GlobalWin
 
 std::string VulkanRenderer::MirrorImages(const std::vector<ImageRecordsOf>& of, AddressSpace& as, GlobalWindows& gw) {
     written_mirrors_.clear();
-    struct Use { u64 address, size; bool write; u32* record; GlobalWindows::Reach* buffer = nullptr; };
+    struct Use { u64 address, size; bool write; u32* record; GlobalWindows::Reach* buffer = nullptr; u64 bytes = 0; }; // `bytes`: of a row
     std::vector<Use> uses;
     for (const ImageRecordsOf& o : of)
         for (u32 k : o.shader->global_images) {
             using namespace shader::ir;
             u32* const w = &o.words->at(size_t{k} * kImageWords);
             if (!w[ImgWidth]) continue; // no image
-            u64 size = u64{w[ImgWidth]} * std::max(TextureComponents(k < o.shader->iface.image_shape.size() ? o.shader->iface.image_shape[k] & 0x7F : 0x0Fu).bytes, 1u);
+            const u64 row = u64{w[ImgWidth]} * std::max(TextureComponents(k < o.shader->iface.image_shape.size() ? o.shader->iface.image_shape[k] & 0x7F : 0x0Fu).bytes, 1u);
+            u64 size = row;
             if (w[ImgSliceBytes]) {
                 const u64 slice = w[ImgSliceBytes], layers = std::max(w[ImgLayers], 1u);
                 size = o.shader->images[k].dim == TexDim::D3 ? slice * ((layers + (1u << w[ImgBlockDepth]) - 1) >> w[ImgBlockDepth]) : w[ImgLayerBytes] && layers > 1 ? u64{w[ImgLayerBytes]} * (layers - 1) + slice : slice;
             } else if (w[ImgStride]) {
                 size = u64{w[ImgStride]} * w[ImgHeight];
             }
-            uses.push_back({u64{w[ImgAddrLo]} | u64{w[ImgAddrHi]} << 32, (size + 15) & ~u64{15}, o.shader->global_images_written.count(k) != 0, w});
+            uses.push_back({u64{w[ImgAddrLo]} | u64{w[ImgAddrHi]} << 32, (size + 15) & ~u64{15}, o.shader->global_images_written.count(k) != 0, w, nullptr, row});
         }
     std::vector<GlobalWindows::Reach*> buffers;
     ChooseBuffers(gw, as, buffers);
@@ -690,6 +691,13 @@ std::string VulkanRenderer::MirrorImages(const std::vector<ImageRecordsOf>& of, 
             continue;
         }
         const bool filled = surfaces_.mirror_uploads != fills;
+        m->writes_shape = CachedSurface::kMixed;
+        if (const u32* const w = n == k + 1 && uses[k].address == m->address ? uses[k].record : nullptr; w && w[shader::ir::ImgSliceBytes]) { // one picture
+            using namespace shader::ir;
+            BlockLinear b;
+            b.width_bytes = static_cast<u32>(uses[k].bytes); b.height = w[ImgHeight]; b.depth = std::max(w[ImgLayers], 1u); b.block_height_log2 = w[ImgBlockHeight]; b.block_depth_log2 = w[ImgBlockDepth];
+            m->writes_shape = CachedSurface::Shape(b);
+        }
         for (; k < n; ++k) {
             const u64 to = m->mirror.address + (uses[k].address - m->address);
             if (GlobalWindows::Reach* const b = uses[k].buffer) {
@@ -2324,7 +2332,7 @@ bool VulkanRenderer::CopyDepth(const BlitCall& b, AddressSpace& as, std::string&
     if (!whole && !dst->dirty) return false;
     if (!dst->dirty) {
         if (!surfaces_.OnlyMirrors(dst->place)) return false;
-        if (why = surfaces_.Supersede(as, dst->place); !why.empty()) return false; // what is newest there now goes first
+        if (why = surfaces_.Supersede(as, *dst); !why.empty()) return false; // what is newest there now goes first
     }
     const bool ok = dev_.Record([&](VkCommandBuffer cmd) {
         const Functions& f = dev_.fn();
@@ -2349,8 +2357,9 @@ bool VulkanRenderer::CopyRect(const RectCopy& r, AddressSpace& as, std::string& 
     CachedSurface* const src = surfaces_.FindDirty(as, r.src, r.row_bytes, r.rows, from_slice);
     CachedSurface* const dst = surfaces_.FindDirty(as, r.dst, r.row_bytes, r.rows, to_slice);
     if ((!src && !dst) || (src && src == dst)) return false;
-    const auto offset = [](const CachedSurface& s, const RectSide& side, u32 slice) { return VkOffset3D{static_cast<i32>(side.x / s.color.bpp), static_cast<i32>(side.y), s.layers.volume ? static_cast<i32>(slice) : 0}; };
-    const auto layer = [](const CachedSurface& s, u32 slice) { return VkImageSubresourceLayers{VK_IMAGE_ASPECT_COLOR_BIT, 0, s.layers.volume ? 0 : slice, 1}; };
+    // (the slices of a volume are layers of its image as well)
+    const auto offset = [](const CachedSurface& s, const RectSide& side) { return VkOffset3D{static_cast<i32>(side.x / s.color.bpp), static_cast<i32>(side.y), 0}; };
+    const auto layer = [](u32 slice) { return VkImageSubresourceLayers{VK_IMAGE_ASPECT_COLOR_BIT, 0, slice, 1}; };
     Attach(as);
     if (src && !dst && !r.dst.pitch) { // to a picture that is in the game's memory: by the way of the 2D engine's copies
         if (src->layers.volume || r.dst.z || r.dst.x % src->color.bpp) return false;
@@ -2369,7 +2378,7 @@ bool VulkanRenderer::CopyRect(const RectCopy& r, AddressSpace& as, std::string& 
     view_.BeginOperation();
     if (src && dst) {
         if (src->color.bpp != dst->color.bpp || !src->place || !dst->place || src->place.Overlaps(dst->place)) return false;
-        const VkImageCopy c{layer(*src, from_slice), offset(*src, r.src, from_slice), layer(*dst, to_slice), offset(*dst, r.dst, to_slice), {r.row_bytes / dst->color.bpp, r.rows, 1}};
+        const VkImageCopy c{layer(from_slice), offset(*src, r.src), layer(to_slice), offset(*dst, r.dst), {r.row_bytes / dst->color.bpp, r.rows, 1}};
         const bool ok = dev_.Record([&](VkCommandBuffer cmd) {
             const Functions& f = dev_.fn();
             ForCopy(f, cmd, *src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, false);
@@ -2401,7 +2410,7 @@ bool VulkanRenderer::CopyRect(const RectCopy& r, AddressSpace& as, std::string& 
             from = staging.buffer;
             at = staging.offset;
         }
-        const VkBufferImageCopy c{at, row / bpp, 0, layer(*dst, to_slice), offset(*dst, r.dst, to_slice), {r.row_bytes / bpp, r.rows, 1}};
+        const VkBufferImageCopy c{at, row / bpp, 0, layer(to_slice), offset(*dst, r.dst), {r.row_bytes / bpp, r.rows, 1}};
         const bool ok = dev_.Record([&](VkCommandBuffer cmd) {
             const Functions& f = dev_.fn();
             ForCopy(f, cmd, *dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, false);
@@ -2421,7 +2430,7 @@ bool VulkanRenderer::CopyRect(const RectCopy& r, AddressSpace& as, std::string& 
         VkBuffer to = VK_NULL_HANDLE;
         VkDeviceSize at = 0;
         if (!view_.Reach(as, r.dst.address, span, to, at) || at % bpp || at % 4) return false;
-        const VkBufferImageCopy c{at, r.dst.pitch_bytes / bpp, 0, layer(*src, from_slice), offset(*src, r.src, from_slice), {r.row_bytes / bpp, r.rows, 1}};
+        const VkBufferImageCopy c{at, r.dst.pitch_bytes / bpp, 0, layer(from_slice), offset(*src, r.src), {r.row_bytes / bpp, r.rows, 1}};
         const bool ok = dev_.Record([&](VkCommandBuffer cmd) {
             const Functions& f = dev_.fn();
             ForCopy(f, cmd, *src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, false);
