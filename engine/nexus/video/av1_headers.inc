@@ -22,10 +22,13 @@ struct Av1Decoder::Impl {
     std::deque<Shown> pending; // decoded, not given out: with `ahead` the newest stays until the next call, while its filters run
     bool ahead = false;
     u64 tag = 0;
+    Shown shown{};             // the last of them
+    bool hurry = false, left_out = false; // `left_out`: the tiles that come are of a picture that is not decoded
+    u64 left_out_so_far = 0;
 
     void Settle(int left = 0) { std::unique_lock<std::mutex> g(m); cv.wait(g, [&] { return running <= left; }); }
     void Drop() { if (job && job->started) { job->Stop(); Settle(); } job.reset(); } // a picture that is not finished
-    void Reset() { Drop(); Settle(); pending.clear(); for (auto& s : slots) s.reset(); have_seq = false; }
+    void Reset() { Drop(); Settle(); pending.clear(); shown = {}; left_out = false; for (auto& s : slots) s.reset(); have_seq = false; }
 
     // ---- 5.5 ----
     void ReadSequence(Bits& b) {
@@ -693,7 +696,7 @@ struct Av1Decoder::Impl {
         if (h.seg_enabled && !h.seg_update_map) { if (j->prev_segments) f.segments.assign(j->prev_segments, j->prev_segments + j->segments.size()); else f.segments.assign(j->segments.size(), 0); }
         else f.segments = j->segments;
         for (int i = 0; i < 8; ++i) if (h.refresh >> i & 1) slots[static_cast<size_t>(i)] = j->f;
-        if (h.show) pending.push_back({j->f, h.grain, tag});
+        if (h.show) { pending.push_back({j->f, h.grain, tag}); shown = pending.back(); }
         if (!pool.size()) { Filter(j); }
         Give(out, !ahead ? 0 : builders.size() < 3 ? 1 : 2);
     }
@@ -721,6 +724,7 @@ struct Av1Decoder::Impl {
         const FramePtr f = slots[static_cast<size_t>(h.existing)];
         if (!f) Bad("a picture to show that is not there");
         pending.push_back({f, f->grain, tag});
+        shown = pending.back();
         Give(out, !ahead ? 0 : builders.size() < 3 ? 1 : 2);
         if (f->type == KEY_FRAME) { // everything starts again from it (7.21)
             for (auto& s : slots) s = f;
@@ -756,12 +760,20 @@ struct Av1Decoder::Impl {
                 JobPtr j = ReadHeader(q);
                 if (j->h.show_existing) { const Header h = j->h; j.reset(); ShowExisting(h, out); break; }
                 Drop();
+                left_out = hurry && j->h.show && !j->h.refresh && shown.f;
+                if (left_out) { // (nothing is kept of such a picture: what comes after is as if it had been decoded)
+                    j.reset();
+                    ++left_out_so_far;
+                    pending.push_back({shown.f, shown.grain, tag});
+                    Give(out, !ahead ? 0 : builders.size() < 3 ? 1 : 2);
+                    break;
+                }
                 job = std::move(j);
                 tiles_done = 0;
                 if (type == 6) { q.Align(); ReadTiles(d + q.at / 8, size - std::min(size, q.at / 8), out); }
                 break;
             }
-            case 4: ReadTiles(d, size, out); break;
+            case 4: if (!left_out) ReadTiles(d, size, out); break;
             default: break;
             }
         }
@@ -771,6 +783,8 @@ struct Av1Decoder::Impl {
 Av1Decoder::Av1Decoder(int helpers) : impl_(std::make_unique<Impl>(helpers)) {}
 Av1Decoder::~Av1Decoder() = default;
 void Av1Decoder::Reset() { impl_->Reset(); }
+void Av1Decoder::Hurry(bool on) { impl_->hurry = on; }
+u64 Av1Decoder::LeftOut() const { return impl_->left_out_so_far; }
 void Av1Decoder::SetGrain(bool on) { impl_->grain_on = on; }
 void Av1Decoder::SetAhead(bool on) { impl_->ahead = on; }
 size_t Av1Decoder::Held() const { return impl_->pending.size(); }

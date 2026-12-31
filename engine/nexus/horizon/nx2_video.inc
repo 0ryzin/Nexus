@@ -137,7 +137,7 @@ private:
     void End(kernel::Kernel& k) { // the report of a film
         if (!movie_) return;
         const auto t = movie_->Tell();
-        if (t.pictures) k.Notice("a movie (" + t.kind + "): " + std::to_string(t.pictures) + " pictures decoded, " + Tenths(t.average_ms) + " ms each, the longest " + Tenths(t.longest_ms) + " ms; " + std::to_string(late_) + " came late; a frame has " + Tenths(t.kib) + " KiB, and " + Tenths(t.waiting) + " were there already when one came");
+        if (t.pictures) k.Notice("a movie (" + t.kind + "): " + std::to_string(t.pictures) + " pictures decoded, " + Tenths(t.average_ms) + " ms each, the longest " + Tenths(t.longest_ms) + " ms; " + std::to_string(t.left_out) + " left out to keep up, " + std::to_string(late_) + " came late; a frame has " + Tenths(t.kib) + " KiB, and " + Tenths(t.waiting) + " were there already when one came");
         late_ = 0;
     }
     static std::string Tenths(double v) { const int n = static_cast<int>(v * 10 + 0.5); return std::to_string(n / 10) + "." + std::to_string(n % 10); }
@@ -154,6 +154,7 @@ private:
             else if (due > now) return;
             else if (now - due > 20'000) ++late_;
             last_time_ = time;
+            if (movie_) movie_->Clock(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() - now + clock_);
             Picture p;
             if (shot) { p.image = shot->image; p.width = shot->width; p.height = shot->height; p.time = time; p.last = shot->last; movie_->Pop(); }
             else {

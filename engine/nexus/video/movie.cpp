@@ -27,6 +27,8 @@ struct Movie::Codec {
     virtual size_t Held() const { return 0; }      // pictures that threads still work on, or that wait for a later call
     virtual void Finished(std::vector<Decoded>&) {} // those of them that are done
     virtual void Reset() = 0;
+    virtual void Hurry(bool) {}   // pictures that no other needs may be left out, from the next frame on
+    virtual u64 LeftOut() const { return 0; }
 };
 
 struct Movie::Av1 final : Codec {
@@ -51,6 +53,8 @@ struct Movie::Av1 final : Codec {
     size_t Held() const override { return d.Held(); }
     void Finished(std::vector<Decoded>& out) override { std::vector<Av1Picture> p; d.TakeFinished(p); Take(p, out); }
     void Reset() override { d.Reset(); }
+    void Hurry(bool on) override { d.Hurry(on); }
+    u64 LeftOut() const override { return d.LeftOut(); }
 };
 struct Movie::Vp9 final : Codec {
     std::unique_ptr<Vp9Stream> d = std::make_unique<Vp9Stream>();
@@ -153,6 +157,7 @@ void Movie::Pop() {
     { std::lock_guard<std::mutex> g(m_); if (!out_.empty()) out_.pop_front(); }
     cv_.notify_all();
 }
+void Movie::Clock(i64 at) { std::lock_guard<std::mutex> g(m_); clock_ = at; }
 void Movie::Flush() {
     std::vector<u32> images;
     {
@@ -161,6 +166,7 @@ void Movie::Flush() {
         in_.clear();
         made_.clear();
         out_.clear();
+        clock_ = 0;
         ++turn_;
     }
     if (back_ && !images.empty()) back_(images);
@@ -272,7 +278,11 @@ void Movie::Work() {
         const bool fresh = pictures.empty();
         if (fresh) { p = std::move(in_.front()); in_.pop_front(); }
         const Shape shape = shape_;
+        const i64 due = clock_;
         g.unlock();
+        // A frame whose time has come before it is even begun: the film has fallen behind (Ocarina of Time's title film came at 35 of 60
+        // pictures a second, ever later than its sound).
+        codec_->Hurry(due && fresh && std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() > due + static_cast<i64>(p.time));
         const auto start = std::chrono::steady_clock::now();
         std::string error;
         if (!p.data.empty()) { const Work::Timer timer(Work::Films, p.data.size()); error = codec_->Decode(p.data, p.time, pictures); }
@@ -287,6 +297,7 @@ void Movie::Work() {
         if (!error.empty() && told_.error.empty()) told_.error = error;
         if (!p.data.empty()) { total_ms_ += ms; told_.longest_ms = std::max(told_.longest_ms, ms); }
         told_.pictures += items.size();
+        told_.left_out = codec_->LeftOut();
         if (!error.empty() && items.empty()) { Item n; n.time = p.time; n.shape = shape; items.push_back(std::move(n)); } // the picture before stays: the program counts on one for each frame
         if (p.last && items.empty()) { Item n; n.end = true; n.time = p.time; n.shape = shape; items.push_back(std::move(n)); }
         if (p.last) items.back().last = true;

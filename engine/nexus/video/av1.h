@@ -47,6 +47,9 @@ public:
     // With `ahead`: the pictures that are not given out yet, and those of them that are finished, without a wait for the others.
     size_t Held() const;
     void TakeFinished(std::vector<Av1Picture>& out);
+    // In a hurry: a picture that no other refers to is not decoded, and the one shown before it comes in its place. How many were left out.
+    void Hurry(bool on);
+    u64 LeftOut() const;
     // Forgets everything (a jump within a film).
     void Reset();
     // Without film grain the picture is what references use (for tests; films want it).

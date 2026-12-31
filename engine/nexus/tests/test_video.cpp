@@ -70,6 +70,44 @@ std::string DecodeAv1File(const std::vector<u8>& d, size_t& pictures, int helper
     take();
     return error;
 }
+// A decoder in a hurry leaves out the pictures that no other needs: as many come as before, each what it was or the one before it.
+void Hurried(const std::string& dir) {
+    u64 left_out = 0;
+    for (const char* file : {"av1_tools.ivf", "av1_10bit.ivf", "av1_grain.ivf", "av1_superres.ivf", "av1_sizes.ivf", "av1_segments.ivf", "av1_tiles.ivf"})
+        for (int helpers : {0, 4}) {
+            std::ifstream in(dir + "/" + file, std::ios::binary);
+            const auto frames = IvfFrames(std::vector<u8>((std::istreambuf_iterator<char>(in)), {}));
+            std::vector<std::vector<u64>> sums(2);
+            for (int hurried = 0; hurried < 2; ++hurried) {
+                video::Av1Decoder a(helpers);
+                a.SetAhead(true);
+                a.SetGrain(false);
+                std::vector<video::Av1Picture> out;
+                for (size_t k = 0; k < frames.size(); ++k) {
+                    a.Hurry(hurried && k % 5 != 4);
+                    CHECK(a.Decode(frames[k].data(), frames[k].size(), out, k).empty(), "%s in a hurry", file);
+                }
+                a.Drain(out);
+                for (const auto& p : out) {
+                    u64 h = 1469598103934665603ull;
+                    for (int k = 0; k < (p.mono ? 1 : 3); ++k)
+                        for (u32 y = 0; y < (k ? (p.height + p.sub_y) >> p.sub_y : p.height); ++y)
+                            for (u32 x = 0; x < (k ? (p.width + p.sub_x) >> p.sub_x : p.width) * (p.bit_depth > 8 ? 2 : 1); ++x) h = (h ^ p.plane[k][size_t{y} * p.stride[k] + x]) * 1099511628211ull;
+                    sums[static_cast<size_t>(hurried)].push_back(h);
+                }
+                left_out += a.LeftOut();
+                CHECK(hurried || !a.LeftOut(), "%s: a picture left out without a hurry", file);
+            }
+            CHECK(sums[0].size() == sums[1].size(), "%s in a hurry: %zu pictures of %zu", file, sums[1].size(), sums[0].size());
+            size_t before = 0;
+            for (size_t k = 0; k < std::min(sums[0].size(), sums[1].size()); ++k) {
+                if (sums[1][k] == sums[0][k]) before = k;
+                else CHECK(sums[1][k] == sums[0][before], "%s in a hurry: picture %zu is neither itself nor the one before", file, k);
+            }
+        }
+    CHECK(left_out > 0, "no picture was left out in a hurry");
+    std::printf("in a hurry: %llu pictures left out\n", (unsigned long long)left_out);
+}
 // A film as a Switch 2 game plays it: every frame gives its picture, with its time, in the shape of the game's images.
 void Movies(const std::string& dir) {
     const auto read = [&](const char* n) { std::ifstream in(dir + "/" + n, std::ios::binary); return std::vector<u8>((std::istreambuf_iterator<char>(in)), {}); };
@@ -472,6 +510,7 @@ int main(int argc, char** argv) {
             DecodeAv1File(bad, m, static_cast<int>(k % 4), k & 1);
         }
     }
+    Hurried(dir);
     Movies(dir);
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;

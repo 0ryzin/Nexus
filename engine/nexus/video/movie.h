@@ -53,9 +53,10 @@ public:
     size_t Waiting() const;       // frames that are not decoded yet
     const Shot* Next() const;     // the next picture, if it is ready; valid until Pop, Flush
     void Pop();
+    void Clock(i64 at);           // when the picture of time 0 is due, by the computer's steady clock in us: a decoder that is late leaves out what it can
     void Flush();                 // a jump: everything that waits is forgotten
     // What happened so far, for the report; an error is told once.
-    struct Told { u64 pictures = 0; double average_ms = 0, longest_ms = 0, waiting = 0, kib = 0; /* frames that waited when one came, and its size, on average */ std::string error; std::string kind; };
+    struct Told { u64 pictures = 0; double average_ms = 0, longest_ms = 0, waiting = 0, kib = 0; /* frames that waited when one came, and its size, on average */ u64 left_out = 0; std::string error; std::string kind; };
     Told Tell();
 
 private:
@@ -80,6 +81,7 @@ private:
     std::vector<std::shared_ptr<std::vector<u8>>> rooms_; // for pictures (Hand's)
     std::shared_ptr<std::vector<u8>> Room(size_t bytes);
     u64 images_ = 0; // counts Images
+    i64 clock_ = 0;  // 0: not known
     Shape shape_;
     Told told_;
     double total_ms_ = 0;
