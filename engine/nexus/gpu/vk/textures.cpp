@@ -34,10 +34,22 @@ VkImageAspectFlags WholeAspect(const TexturePlan& p) {
 }
 VkImageAspectFlags Aspect(const TexturePlan& p) { return p.stencil && p.format != VK_FORMAT_R8_UINT ? VK_IMAGE_ASPECT_STENCIL_BIT : p.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT; }
 constexpr u64 kInPlaceBuffer = 4096; // (smaller ones are copied: nothing waits for them)
+// How the card makes floats of a depth texture's texels (none: it is left to the processor; texture_plan.cpp, DepthTexel).
+std::optional<Tiler::Part::What> DepthPart(u32 components, const Device& dev) {
+    switch (components) {
+    case 0x3a: return Tiler::Part::Low16;                     // Z16
+    case 0x2a: case 0x2b: return Tiler::Part::Low24;          // X8Z24, S8Z24
+    case 0x29: return Tiler::Part::High24;                    // Z24S8
+    case 0x2f: if (dev.caps().depth_range_unrestricted) return Tiler::Part::Plain; break; // ZF32
+    case 0x30: if (dev.caps().depth_range_unrestricted) return Tiler::Part::FloatWide; break; // ZF32_X24S8
+    default: break;
+    }
+    return std::nullopt;
+}
 // Texels that are the same bytes in the image and in guest memory, in rows of whole words (gpu/vk/tiler.h).
 bool Tileable(const TexturePlan& p, const Device& dev) {
     if (p.stencil || p.unpacked || p.cell.samples() > 1) return false;
-    if (p.depth && (p.header.components != 0x2f || !dev.caps().depth_range_unrestricted || p.format != VK_FORMAT_D32_SFLOAT)) return false; // (others are converted)
+    if (p.depth && (p.format != VK_FORMAT_D32_SFLOAT || !DepthPart(p.header.components, dev))) return false;
     for (const TextureLevel& lv : p.layout.level)
         if (!Tiler::Fits(lv.width_el * lv.element_bytes, lv.block_linear ? 0 : lv.pitch) || (!lv.block_linear && lv.depth > 1)) return false;
     return true;
@@ -797,6 +809,7 @@ std::string TextureSet::RecordUpload(VkCommandBuffer cmd, VkPipelineStageFlags d
             for (u32 k = 0; k < l.layers; ++k)
                 for (const TextureLevel& lv : l.level) {
                     parts.push_back({t.parts[part++], to, lv.width_el * lv.element_bytes, lv.height_el, lv.depth, 0, lv.bl, lv.block_linear ? 0 : lv.pitch});
+                    if (t.plan().depth) parts.back().what = *DepthPart(t.plan().header.components, dev_);
                     to += UploadBytes(t.plan(), lv);
                 }
             if (t.place && surfaces_->used_in_place) surfaces_->used_in_place(t.place, false);

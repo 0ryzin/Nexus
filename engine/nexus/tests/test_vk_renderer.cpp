@@ -2562,30 +2562,31 @@ int main(int argc, char** argv) {
         sa.Exit();
         const auto fetch_prog = fa.Finish(), shadow_prog = sa.Finish();
         constexpr u64 kQmd = kGpu + 0xF9000, kOut = kGpu + 0xC8000;
-        auto launch = [&](Rig& r, const std::vector<u64>& words, const tic_tsc::Words& tic, const tic_tsc::Words& tsc, u32 bx, u32 by) {
-            r.Put(kRegion + 0x800, words.data(), words.size() * 8);
-            const u64 ptr = kOut;
-            r.Put(kCbuf + 0x300, &ptr, 8);
+        auto launch = [&](Rig& r, const std::vector<u64>& words, const tic_tsc::Words& tic, const tic_tsc::Words& tsc, u32 bx, u32 by, u64 to = kOut, bool wait = true) {
+            const u64 slot = wait ? 0 : 1, kCb = kCbuf + slot * 0x400, kDesc = kQmd + slot * 0x200; // (one that does not wait: in places of its own)
+            r.Put(kRegion + 0x800 + slot * 0x800, words.data(), words.size() * 8);
+            const u64 ptr = to;
+            r.Put(kCb + 0x300, &ptr, 8);
             const u32 handle_word = 5u | (7u << 20);
-            r.Put(kCbuf + 0x200 + 3 * 4, &handle_word, 4);
+            r.Put(kCb + 0x200 + 3 * 4, &handle_word, 4);
             r.Put(kTicPool + 5 * 32, tic.w, 32);
             r.Put(kTscPool + 7 * 32, tsc.w, 32);
             u32 qmd[64] = {};
             auto set = [&qmd](u32 hi, u32 lo, u32 v) { for (u32 b = lo; b <= hi; ++b) { const u32 bit = (v >> (b - lo)) & 1u; qmd[b / 32] = (qmd[b / 32] & ~(1u << (b % 32))) | (bit << (b % 32)); } };
-            set(583, 580, 1); set(579, 576, 7); set(287, 256, 0x800);
+            set(583, 580, 1); set(579, 576, 7); set(287, 256, 0x800 + static_cast<u32>(slot) * 0x800);
             set(415, 384, 1); set(431, 416, 1); set(447, 432, 1);
             set(607, 592, bx); set(623, 608, by); set(639, 624, 1);
-            set(640, 640, 1); set(959, 928, u32(kCbuf + 0x300)); set(967, 960, u32((kCbuf + 0x300) >> 32)); set(991, 975, 0x100);
-            set(642, 642, 1); set(959 + 128, 928 + 128, u32(kCbuf + 0x200)); set(967 + 128, 960 + 128, u32((kCbuf + 0x200) >> 32)); set(991 + 128, 975 + 128, 0x100);
-            r.Put(kQmd, qmd, sizeof qmd);
+            set(640, 640, 1); set(959, 928, u32(kCb + 0x300)); set(967, 960, u32((kCb + 0x300) >> 32)); set(991, 975, 0x100);
+            set(642, 642, 1); set(959 + 128, 928 + 128, u32(kCb + 0x200)); set(967 + 128, 960 + 128, u32((kCb + 0x200) >> 32)); set(991 + 128, 975 + 128, 0x100);
+            r.Put(kDesc, qmd, sizeof qmd);
             r.IncSub(1, 0x000, {0xB1C0});
             r.IncSub(1, 0x1608, {u32(kRegion >> 32), u32(kRegion)});
             r.IncSub(1, 0x2608, {2});
             r.IncSub(1, 0x1574, {u32(kTicPool >> 32), u32(kTicPool), 15});
             r.IncSub(1, 0x155C, {u32(kTscPool >> 32), u32(kTscPool), 15});
-            r.IncSub(1, 0x02B4, {u32(kQmd >> 8)});
+            r.IncSub(1, 0x02B4, {u32(kDesc >> 8)});
             r.IncSub(1, 0x02BC, {3});
-            return r.Submit(gap);
+            return !wait || r.Submit(gap);
         };
         for (const bool pass : {false, true}) for (u32 deep = 0; deep < 6; ++deep) { // a table of 32 x 32 x 32 colours looked up between its texels (TEXS.LZ 3D): what it says is where it is
             shader_asm::Asm ta;
@@ -2701,7 +2702,13 @@ int main(int argc, char** argv) {
         };
         const auto nearest = tic_tsc::Sampler(1, 1, 1);
         struct F { u32 comps, bytes, src; const char* name; };
-        for (const F fm : {F{0x2b, 4, 2, "S8Z24"}, F{0x29, 4, 3, "Z24S8"}, F{0x3a, 2, 2, "Z16"}, F{0x2f, 4, 2, "ZF32"}}) {
+        shader_asm::Asm ca; // word n from c0[8] to c0[0]
+        ca.Emit(s2r(0, 0x21)); ca.Emit(R(0x5c18, 2, 0, 0xFF) | (u64{2} << 39));
+        ca.Emit(shader_programs::Ldc(4, 0, 8)); ca.Emit(shader_programs::Ldc(5, 0, 12)); ca.Emit(shader_programs::Ldc(6, 0, 0)); ca.Emit(shader_programs::Ldc(7, 0, 4));
+        ca.Emit(R(0x5c10, 4, 4, 2)); ca.Emit(R(0x5c10, 6, 6, 2)); ca.Emit(mem(0xeed4, 9, 4, 0)); ca.Emit(mem(0xeedc, 9, 6, 0)); ca.Exit();
+        const auto copy_prog = ca.Finish();
+        // (as it is in memory, and as a program of the graphics card has just made it: then the card makes the floats as well)
+        for (const bool made : {false, true}) for (const F fm : {F{0x2b, 4, 2, "S8Z24"}, F{0x29, 4, 3, "Z24S8"}, F{0x3a, 2, 2, "Z16"}, F{0x2f, 4, 2, "ZF32"}, F{0x30, 8, 2, "ZF32_X24S8"}}) {
             const BlockLinear tl{8 * fm.bytes, 8, 1, 0, 0};
             std::vector<u8> tex(tl.size());
             std::vector<float> want(64);
@@ -2713,16 +2720,26 @@ int main(int argc, char** argv) {
                     else if (fm.comps == 0x29) { const u32 d = i * 262143u; w = (d << 8) | 0x5Au; want[i] = d / 16777215.0f; } // stencil 0x5A below
                     else if (fm.comps == 0x3a) { const u32 d = i * 1000u; w = d; want[i] = d / 65535.0f; }
                     else { const float d = i / 63.0f; std::memcpy(&w, &d, 4); want[i] = d; }
-                    std::memcpy(&tex[tl.Offset(x * fm.bytes, y)], &w, fm.bytes);
+                    std::memcpy(&tex[tl.Offset(x * fm.bytes, y)], &w, std::min(fm.bytes, 4u));
                 }
             Rig r(&renderer);
-            r.Put(kTexture, tex.data(), tex.size());
+            const u64 tiled = renderer.tiler().moved;
+            if (made) {
+                const u64 from = kGpu + 0x40000;
+                r.Put(from, tex.data(), tex.size());
+                r.Put(kCbuf + 0x708, &from, 8);
+                CHECK(launch(r, copy_prog, depth_tic(0x2f, 7, 8, 8, 2), nearest, static_cast<u32>(tex.size() / 4), 1, kGpu + 0x48000, false), "a depth texture made by a program: %s", gap.c_str());
+                r.IncSub(4, 0x000, {0xB0B5}); // (and brought there by the card)
+                r.IncSub(4, 0x0400, {u32((kGpu + 0x48000) >> 32), u32(kGpu + 0x48000), u32(kTexture >> 32), u32(kTexture), 0, 0, u32(tex.size()), 1});
+                r.IncSub(4, 0x0300, {0x182});
+            } else r.Put(kTexture, tex.data(), tex.size());
             std::vector<float> out(64, -1.0f);
             r.Put(kOut, out.data(), 256);
-            const bool ok = launch(r, fetch_prog, depth_tic(fm.comps, fm.comps == 0x2f ? 7 : 2, 8, 8, fm.src), nearest, 8, 8);
+            const bool ok = launch(r, fetch_prog, depth_tic(fm.comps, fm.comps == 0x2f || fm.comps == 0x30 ? 7 : 2, 8, 8, fm.src), nearest, 8, 8);
             r.Get(kOut, out.data(), 256);
             int bad = 0;
             for (u32 i = 0; i < 64; ++i) bad += out[i] != want[i];
+            if (made && dev->caps().direct_images && dev->caps().host_import && dev->caps().depth_range_unrestricted && !Rig::Swapped()) CHECK(renderer.tiler().moved > tiled, "depth texture %s: made by the processor", fm.name);
             CHECK(ok && bad == 0, "depth texture %s fetched: %s (%d differ; texel 9: %g, want %g)", fm.name, gap.c_str(), bad, out[9], want[9]);
         }
         { // (b) shadow sampling, LEQUAL: reference <= texel (0.50000003) passes

@@ -13,11 +13,15 @@ layout(push_constant) uniform Part {
     uint slice_blocks;        // blocks in a layer of blocks
     uint shifts;              // block height and depth (logarithms, in GOBs and slices): bits 0..7, 8..15
     uint first_slice;
-    uint mode;                // 1: to the guest, 2: pitch layout, 4: the desktop's GOBs (gpu/block_linear.h); bits 8..10: what a pixel is
+    uint mode;                // 1: to the guest, 2: pitch layout, 4: the desktop's GOBs (gpu/block_linear.h); bits 8..11: what a pixel is
     uint stencil;             // with a stencil: from `packed` to its bytes, one for each pixel
 } p;
 // Depth and stencil lie together in guest memory; Vulkan copies them one by one: 4 bytes of depth (24 bits in the low ones), a byte of stencil.
 const uint kPlain = 0, kS8Z24 = 1, kZ24S8 = 2, kX8Z24 = 3, kZF32X24S8 = 4;
+// Depths on their way to an image of floats, for programs that read them: 24 bits in the low ones of a word, or in the high ones; 16 bits; a float
+// and a word beside it. Any number of pixels in a row.
+const uint kLow24 = 5, kHigh24 = 6, kLow16 = 7, kFloatWide = 8;
+uint Depth(uint v, uint most) { return v == most ? 0x3F800000u : floatBitsToUint(float(v) / float(most)); }
 uint64_t Place(uint x, uint y, uint k) { // of byte `x` (a multiple of 16) of a row
     if ((p.mode & 2) != 0) return uint64_t(y) * p.blocks_x + x;
     const uint bh = p.shifts & 0xFF, bd = p.shifts >> 8 & 0xFF, z = p.first_slice + k;
@@ -31,7 +35,7 @@ uint64_t Place(uint x, uint y, uint k) { // of byte `x` (a multiple of 16) of a 
 void main() {
     const uint x = gl_GlobalInvocationID.x * 16, y = gl_GlobalInvocationID.y, k = gl_GlobalInvocationID.z;
     if (x >= p.row || y >= p.height) return;
-    const uint what = p.mode >> 8 & 7;
+    const uint what = p.mode >> 8 & 15;
     const bool to_guest = (p.mode & 1) != 0;
     if (what == kPlain) {
         const uint64_t at = uint64_t(k) * p.height * p.row + uint64_t(y) * p.row + x;
@@ -39,6 +43,14 @@ void main() {
         const uint n = min(4u, (p.row - x) >> 2);
         if (to_guest) for (uint i = 0; i < n; ++i) g.w[i] = l.w[i];
         else for (uint i = 0; i < n; ++i) l.w[i] = g.w[i];
+        return;
+    }
+    if (what >= kLow24) { // (only from the guest)
+        const uint bytes = what == kLow16 ? 2 : what == kFloatWide ? 8 : 4, px = p.row / bytes, n = min(16u, p.row - x) / bytes;
+        const uint64_t at = uint64_t(k) * p.height * px + uint64_t(y) * px + x / bytes;
+        Words g = Words(p.guest + Place(x, y, k)), l = Words(p.packed + at * 4);
+        for (uint i = 0; i < n; ++i)
+            l.w[i] = what == kLow24 ? Depth(g.w[i] & 0xFFFFFF, 0xFFFFFF) : what == kHigh24 ? Depth(g.w[i] >> 8, 0xFFFFFF) : what == kLow16 ? Depth(g.w[i >> 1] >> 16 * (i & 1) & 0xFFFF, 0xFFFF) : g.w[i * 2];
         return;
     }
     // four pixels at a time (rows are multiples of four pixels), so that their stencils are one word

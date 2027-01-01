@@ -40,7 +40,7 @@ public:
         u32 row = 0, height = 0, depth = 1, first_slice = 0; // bytes, rows, slices
         BlockLinear bl;
         u32 pitch = 0;                // not zero: rows this many bytes apart, in place of `bl`
-        enum What : u32 { Plain, S8Z24, Z24S8, X8Z24, ZF32X24S8 } what = Plain; // depth and stencil together there, one by one in the scratch buffer
+        enum What : u32 { Plain, S8Z24, Z24S8, X8Z24, ZF32X24S8, Low24, High24, Low16, FloatWide } what = Plain; // depth and stencil together there, one by one in the scratch buffer; from Low24 on: depths as floats, to there only
         u32 stencil = 0;              // with a stencil: how far behind `packed`
         std::vector<GuestMemoryView::Piece> pieces = {}; // or where it is, when that is not one piece (Buffers, of this part alone)
     };
