@@ -2129,12 +2129,12 @@ int main(int argc, char** argv) {
         b.Emit(Ldc(6, 0, 0x10)); b.Emit(Ldc(7, 0, 0x14)); b.Emit(R(0x5c10, 6, 6, 3)); b.Mov32i(9, 7); b.Emit(mem(0xeedc, 9, 6)); b.Exit();
         const auto wa = a.Finish(), wb = b.Finish();
         constexpr u64 kFrom = kGpu + 0x20000, kCounts = kGpu + 0x30000, kOut = kGpu + 0x48000, kQmd = kGpu + 0xF9000;
-        for (const bool two : {false, true}) // the 16-bit ones as four bytes each, or as two
+        for (const int two : {0, 1, 6, 8}) // the 16-bit ones as four bytes each, or as two; or the first two numbers in one piece, or all three
             for (const bool twice : {false, true}) { // another launch after it with a grid from the commands: the old one is forgotten
                 Rig r(&renderer);
                 r.Put(kRegion, wa.data(), wa.size() * 8);
                 r.Put(kRegion + 0x800, wb.data(), wb.size() * 8);
-                const u32 grid[3] = {5, 3, 2};
+                const u32 grid[3] = {5, two == 8 ? 3u | 2u << 16 : 3u, 2};
                 r.Put(kFrom, grid, sizeof grid);
                 r.Put(kOut, std::vector<u8>(0x1000, 0).data(), 0x1000);
                 const auto describe = [&](u64 at, u32 program, u32 x, u32 y, u32 z, u32 threads, u64 to, bool sized = true) {
@@ -2147,7 +2147,7 @@ int main(int argc, char** argv) {
                     set(640, 640, 1); set(959, 928, u32(at + 0x100)); set(967, 960, u32((at + 0x100) >> 32)); set(991, 975, 0x100);
                     return qmd;
                 };
-                const auto first = describe(kQmd, 0, 1, 1, 1, 3, kCounts), second = describe(kQmd + 0x200, 0x800, 99, 98, 97, 1, kOut);
+                const auto first = describe(kQmd, 0, 1, 1, 1, 3, kCounts), second = describe(kQmd + 0x200, 0x800, 99, 98, two == 6 ? 2 : 97, 1, kOut);
                 r.Put(kQmd, first.data(), 256);
                 r.Put(kQmd + 0x200, second.data(), 256);
                 const u64 waits = renderer.waits().read, taken = renderer.counts_on_card;
@@ -2156,13 +2156,13 @@ int main(int argc, char** argv) {
                 r.IncSub(1, 0x02B4, {u32(kQmd >> 8)}); r.IncSub(1, 0x02BC, {3});
                 std::vector<GpfifoEntry> v;
                 auto part = [&](u64 address, u64 n) { GpfifoEntry e; e.raw = (address & 0xFFFFFFFC) | (((address >> 32) & 0xFF) << 32) | (n << 42); v.push_back(e); };
-                for (u32 k = 0; k < 3; ++k) {
+                for (u32 k = 0; k < (two > 1 ? 1u : 3u); ++k) {
                     const u64 to = kQmd + 0x200 + (k == 0 ? 48 : k == 1 ? 52 : 54);
-                    r.IncSub(1, 0x0180, {two && k ? 2u : 4u, 1, u32(to >> 32), u32(to)});
+                    r.IncSub(1, 0x0180, {two > 1 ? u32(two) : two && k ? 2u : 4u, 1, u32(to >> 32), u32(to)});
                     r.IncSub(1, 0x01B0, {1});
-                    r.W((1u << 29) | (1u << 16) | (1u << 13) | (0x1B4 / 4)); // (its one word is the next list)
+                    r.W((3u << 29) | ((two > 1 ? 2u : 1u) << 16) | (1u << 13) | (0x1B4 / 4)); // (its one word, or two, is the next list)
                     part(r.pb_start, (r.pb - r.pb_start) / 4);
-                    part(kCounts + 4 * k, 1);
+                    part(kCounts + 4 * k, two > 1 ? 2 : 1);
                     r.pb_start = r.pb;
                 }
                 r.IncSub(1, 0x02B4, {u32((kQmd + 0x200) >> 8)}); r.IncSub(1, 0x02BC, {3});

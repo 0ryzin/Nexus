@@ -2863,7 +2863,13 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
     if (gw.in_place() && !view_.left_out.empty()) notices.push_back(view_.left_out);
     VkBuffer grid_buffer = VK_NULL_HANDLE;
     VkDeviceSize grid_offset = 0;
-    if (c.indirect && (!ReadDirectly(as, c.indirect, 12, grid_buffer, grid_offset) || grid_offset % 4)) { cleanup(); return needed("it is not in one piece for the card"); }
+    if (c.indirect && (!ReadDirectly(as, c.indirect, c.indirect_packed ? c.indirect_packed : 12, grid_buffer, grid_offset) || (!c.indirect_packed && grid_offset % 4))) { cleanup(); return needed("it is not in one piece for the card"); }
+    Device::Buffer grid_words; // three words, made of what is packed there
+    if (c.indirect_packed) {
+        if (!dev_.Transient(12, 16, grid_words, why)) return fail(why);
+        const u32 words[3] = {0, 0, c.grid[2]};
+        std::memcpy(grid_words.map, words, sizeof words);
+    }
     if (!sh.global_hints.empty()) FillHints(sh, gw, images.words);
     if (sh.uses_pool) if (std::string e = PreparePool(as, c.regs, c.sampler_via_header ? 1 : 0); !e.empty()) return fail(e);
     if (std::string e = texset.Create(as, samplers_); !e.empty()) return fail(e);
@@ -2899,12 +2905,23 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
     std::string record_error;
     const bool ok = dev_.Record([&](VkCommandBuffer cmd) {
         if (std::string e = texset.RecordUpload(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT); !e.empty()) { record_error = e; return; }
+        if (c.indirect_packed) {
+            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+            const VkBufferCopy to[2] = {{grid_offset, grid_words.offset, 6}, {grid_offset + 6, grid_words.offset + 8, 2}}; // 32 and 16 bits; 16 more
+            f.vkCmdCopyBuffer(cmd, grid_buffer, grid_words.buffer, c.indirect_packed == 8 ? 2 : 1, to);
+            mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+            f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+        }
         f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
         f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.layout, 0, 1, &set, 0, nullptr);
         if (sh.uses_pool) { const VkDescriptorSet pool = pool_->set(); f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.layout, 1, 1, &pool, 0, nullptr); }
         dev_.Mark(cmd, {true, {c.program_address, 0}, {c.grid[0], c.grid[1], c.grid[2]}, c.shader->cache_key});
         for (const DispatchPart& d : parts) {
-            if (c.indirect) f.vkCmdDispatchIndirect(cmd, grid_buffer, grid_offset);
+            if (c.indirect) f.vkCmdDispatchIndirect(cmd, c.indirect_packed ? grid_words.buffer : grid_buffer, c.indirect_packed ? grid_words.offset : grid_offset);
             else if (parts.size() == 1) f.vkCmdDispatch(cmd, d.count[0], d.count[1], d.count[2]);
             else f.vkCmdDispatchBase(cmd, d.base[0], d.base[1], d.base[2], d.count[0], d.count[1], d.count[2]);
         }

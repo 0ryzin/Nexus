@@ -17,6 +17,7 @@
 
 #include "gpu/block_linear.h"
 #include "gpu/gpu.h"
+#include "gpu/texture.h"
 #include "gpu/vk/renderer.h"
 #include "memory/address_space.h"
 #include "shader_asm.h"
@@ -32,7 +33,7 @@ constexpr u64 kCpu = 0x10000000, kGpu = 0x100000000, kSize = 0x800000;
 constexpr u64 kPictures = kGpu + 0x200000, kPictureBytes = 0x300000; // where the pictures lie
 constexpr u64 kCode = kGpu + 0x700000, kThings = kGpu + 0x600000, kTicPool = kGpu + 0x710000, kTscPool = kGpu + 0x71F000;
 
-struct Picture { u64 at = 0; u32 bpp = 4, w = 8, h = 8, d = 1; BlockLinear bl; };
+struct Picture { u64 at = 0; u32 bpp = 4, w = 8, h = 8, d = 1; BlockLinear bl; bool part = false; tic_tsc::Words tic; }; // `part`: a level of a texture, as which `tic` names it
 
 struct Rig {
     std::shared_ptr<mem::AddressSpace> mem = std::make_shared<mem::AddressSpace>();
@@ -145,6 +146,29 @@ int main(int argc, char** argv) {
             if (std::any_of(pics.begin(), pics.end(), [&](const Picture& q) { return q.at == p.at && q.bl.used() == p.bl.used(); })) p.at = slot;
             pics.push_back(p);
         }
+        // and textures with smaller levels: each level is a picture of its own to who writes it, and one level of the texture to who reads it
+        for (u32 k = 0; k < below(3); ++k) {
+            const u32 bpp = below(3) ? 4 : 8, levels = 2 + below(3), size = 8u << (levels - 1), w = size * (1 + below(64 / size)), h = size * (1 + below(64 / size)), d = below(3) ? 1 : 1 + below(8);
+            u32 bh = below(5), bd = d > 1 ? below(4) : 0;
+            while (bh && (8u << (bh - 1)) >= h) --bh;
+            while (bd && (1u << (bd - 1)) >= d) --bd;
+            const u64 at = kPictures + 0x2A0000 + u64{k} * 0x30000 + below(8) * 0x200;
+            auto tic = tic_tsc::BlockLinear(bpp == 4 ? 0x08 : 0x03, 2, at, w, h, 2, bh, levels - 1, d);
+            tic.Set(104, 102, bd);
+            TextureLayout l;
+            if (std::string e; !LayoutTexture(DecodeTic(tic.w), TextureComponents(bpp == 4 ? 0x08 : 0x03), l, e) || l.total_bytes > 0x2F000) continue;
+            for (u32 i = 0; i < l.levels; ++i) {
+                Picture p;
+                p.bpp = bpp;
+                p.w = l.level[i].width; p.h = l.level[i].height; p.d = l.level[i].depth;
+                p.bl = l.level[i].bl;
+                p.at = at + l.level[i].offset;
+                p.part = true;
+                p.tic = tic;
+                p.tic.Set(227, 224, i).Set(231, 228, i);
+                pics.push_back(p);
+            }
+        }
         r.Put(kCode, program.data(), program.size() * 8);
         const auto smp = tic_tsc::Sampler(1, 1, 1);
         r.Put(kTscPool, smp.w, 32);
@@ -152,7 +176,8 @@ int main(int argc, char** argv) {
             const Picture& p = pics[k];
             auto t = tic_tsc::BlockLinear(p.bpp == 4 ? 0x08 : 0x03, 2, p.at, p.w, p.h, 2, p.bl.block_height_log2, 0, p.d);
             t.Set(104, 102, p.bl.block_depth_log2);
-            r.Put(kTicPool + k * 32, t.w, 32);
+            r.Put(kTicPool + (k + 24) * 32, t.w, 32);
+            r.Put(kTicPool + k * 32, p.part ? p.tic.w : t.w, 32);
         }
         r.Inc(1, 0x1608, {u32(kCode >> 32), u32(kCode)});
         r.Inc(1, 0x2608, {2});
@@ -232,7 +257,7 @@ int main(int argc, char** argv) {
                     from = {below(a.w - w + 1), below(a.h - h + 1), below(a.d - d + 1)};
                     to = {below(b.w - w + 1), below(b.h - h + 1), below(b.d - d + 1)};
                 }
-                const u32 handles[5] = {0, 0, 0, ia, ib};
+                const u32 handles[5] = {0, 0, 0, ia, ib + 24};
                 const u32 offsets[8] = {from.x, from.y, from.z, 0, to.x, to.y, to.z, 0};
                 const u64 cb2 = r.Thing(handles, sizeof handles), cb0 = r.Thing(offsets, sizeof offsets);
                 u32 qmd[64] = {};

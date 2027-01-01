@@ -1835,7 +1835,8 @@ private:
         u32 q[64];
         // Its grid (bytes 48 to 53: 32, 16 and 16 bits) can come from a program of the graphics card, one word for each: then the rest is read,
         // and the card reads the grid where the program put it.
-        const u64 counts = c.gpu.renderer->OnTheCard(c.as, qmd_addr + 48, 10) ? c.gpu.GridFromCard(qmd_addr + 48) : 0;
+        u32 packed = 0;
+        const u64 counts = c.gpu.renderer->OnTheCard(c.as, qmd_addr + 48, 6) ? c.gpu.GridFromCard(qmd_addr + 48, packed) : 0;
         const AddressSpace::Reading what(c.as, "the description of a launch");
         if (counts) std::memset(q, 0, sizeof q);
         if (counts ? !c.as.Read(qmd_addr, q, 48) || !c.as.Read(qmd_addr + 64, q + 16, sizeof q - 64) : !c.as.Read(qmd_addr, q, sizeof q)) return c.Gap("GPU channel error: QMD at unmapped GPU address " + Hex(qmd_addr));
@@ -1866,7 +1867,12 @@ private:
         const shader::StageInterface its = counts ? iface : shader::StageInterface{};
         if (counts) {
             call.grid[0] = call.grid[1] = call.grid[2] = 1;
+            if (u16 depth = 0; packed == 6) {
+                if (!c.as.Read(qmd_addr + 54, &depth, 2)) return c.Gap("GPU channel error: QMD at unmapped GPU address " + Hex(qmd_addr));
+                call.grid[2] = depth;
+            }
             call.indirect = counts;
+            call.indirect_packed = packed;
             grid_refused_ = false;
         }
         Exec e = Start(program, call, iface, c);

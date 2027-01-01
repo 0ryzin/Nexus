@@ -623,7 +623,7 @@ bool Device::Kept(VkDeviceSize size, Buffer& out, std::string& why) {
 bool Device::Transient(VkDeviceSize size, VkDeviceSize align, Buffer& out, std::string& why) {
     out = Buffer{};
     const VkBufferUsageFlags usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
-                                     VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                     VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
                                      (caps_.buffer_device_address ? VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0);
     if (size > kChunk / 2) return CreateBuffer(size, usage, true, out, why); // its own
     VkDeviceSize at = chunks_.used.empty() ? kChunk : (chunk_used_ + align - 1) / align * align;

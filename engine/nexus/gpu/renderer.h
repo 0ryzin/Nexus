@@ -83,6 +83,7 @@ struct ComputeCall {
     bool sampler_via_header = false;               // QMD SAMPLER_INDEX: VIA_HEADER_INDEX
     // Not 0: only the graphics card knows the grid, three words there (`grid` is 1, 1, 1 then). Dispatch answers kNotIndirect when it cannot take it so.
     u64 indirect = 0;
+    u32 indirect_packed = 0; // Gpu::GridFromCard; with 6, grid[2] is as it will be
 };
 
 // A copy of the 2D engine between whole texels: a rectangle of one surface to a rectangle of another.
