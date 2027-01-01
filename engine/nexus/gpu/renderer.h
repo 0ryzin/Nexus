@@ -240,9 +240,10 @@ public:
     virtual bool Later(AddressSpace& as, u64 address, u32 bytes, std::function<void()> f, const u64* value = nullptr) { (void)as; (void)address; (void)bytes; (void)f; (void)value; return false; }
     // The last number that is still to be written to exactly this place, by a release before now: false when there is none, or it is not known.
     virtual bool ToCome(const AddressSpace& as, u64 address, u32 bytes, u64& value) const { (void)as; (void)address; (void)bytes; (void)value; return false; }
-    // Two reports of how many samples were drawn, 16 bytes apart, that someone wants to compare now (24 bytes) while the card still counts:
-    // what was there before, of the last time that the same place was used. False: nothing is known from before, or something else is to come.
-    virtual bool CountedBefore(AddressSpace& as, u64 address, void* out) { (void)as; (void)address; (void)out; return false; }
+    // Memory with the values of signals and reports that are still to come there in it, for work of the card's own (a macro, a condition): it goes on
+    // in its order and does not wait for them. `samples`: some are counts of samples, which nobody knows yet: those
+    // of an earlier picture at the same place, or the first time numbers of which each is another one, so that what hangs on them is drawn. False: nothing is to come there, or something else has to be waited for.
+    virtual bool AsItWillBe(AddressSpace& as, u64 address, u32 bytes, void* out, u64 now, bool& samples) { (void)as; (void)address; (void)bytes; (void)out; (void)now; (void)samples; return false; }
     // Runs what Later took and is due; waits for at most `ns`. True: there is more to come.
     virtual bool Poll(u64 ns) { (void)ns; return false; }
 };

@@ -58,7 +58,8 @@ std::string Counters::Report(const ReportCall& r, AddressSpace& as) {
     const u32 bytes = r.four_words ? 16 : 4;
     if (!as.Find(r.address) || !as.Find(r.address + bytes - 1)) return "a report at an unmapped GPU address"; // (read, one that is still to come there would be waited for)
     const u64 id = next_id_++;
-    waiting_[id] = {&as, r.address, bytes, false, 0, r.report == kSamples || r.report == kSamples64};
+    const bool zero = r.report == kZcull0 || r.report == kZcull1 || r.report == kZcull2 || r.report == kZcull3, samples = r.report == kSamples || r.report == kSamples64;
+    waiting_[id] = {&as, r.address, bytes, (r.report == kNone || zero) && !r.high_word, r.report == kNone ? r.payload : 0, samples, r.time, samples ? "a count of samples" : r.report == kNone ? "a time" : zero ? "a count of zcull" : "another count"};
     if (on_waiting) on_waiting();
     dev_.DeferResult([this, id, r] {
         auto it = waiting_.find(id);
@@ -95,6 +96,23 @@ bool Counters::ToCome(const AddressSpace& as, u64 address, u32 bytes, u64& value
         return true;
     }
     return false;
+}
+bool Counters::Overlay(const AddressSpace& as, u64 address, u32 bytes, u8* out, u64 now, bool before, bool& samples) const {
+    u64 n = 0;
+    samples = false;
+    for (const auto& [id, w] : waiting_) { // (the oldest first)
+        if (w.as != &as || w.address >= address + bytes || address >= w.address + w.bytes) continue;
+        if (!w.known && !w.samples) return false;
+        if (!w.known) { ++n; samples = true; if (before) continue; }
+        const u64 v[2] = {w.known ? w.value : n, w.time ? w.time : now};
+        const u8* const from = reinterpret_cast<const u8*>(v);
+        for (u32 k = 0; k < w.bytes && k < 16; ++k) if (w.address + k >= address && w.address + k < address + bytes) out[w.address + k - address] = from[k];
+    }
+    return true;
+}
+const char* Counters::What(const AddressSpace& as, u64 lo, u64 hi) const {
+    for (const auto& [id, w] : waiting_) if (w.as == &as && w.address < hi && lo < w.address + w.bytes) return w.what;
+    return "";
 }
 void Counters::Later(AddressSpace& as, u64 address, u32 bytes, std::function<void()> f, const u64* value) {
     const u64 id = next_id_++;

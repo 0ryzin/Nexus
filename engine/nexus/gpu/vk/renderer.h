@@ -90,8 +90,8 @@ public:
     u64 signals_held() const { return signals_held_; } // that did not start a batch of their own
     void Overwritten(AddressSpace& as, u64 address, u64 row_bytes, u32 rows) override { surfaces_.Overwritten(as, address, row_bytes, rows); }
     bool Later(AddressSpace& as, u64 address, u32 bytes, std::function<void()> f, const u64* value) override;
-    bool CountedBefore(AddressSpace& as, u64 address, void* out) override;
-    std::map<u64, u32> compared_; // places that two such numbers were read from, and how often they were read while new ones were to come
+    std::map<u64, u32> compared_; // places that counts of samples were read from while new ones were to come: they have an earlier picture's
+    bool AsItWillBe(AddressSpace& as, u64 address, u32 bytes, void* out, u64 now, bool& samples) override;
     bool ToCome(const AddressSpace& as, u64 address, u32 bytes, u64& value) const override { return counters_.ToCome(as, address, bytes, value); }
     bool Poll(u64 ns) override;
     // Why the renderer waited for the device: a synchronisation point, an engine's reads and writes, a change of mappings.

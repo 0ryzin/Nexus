@@ -1806,7 +1806,7 @@ int main(int argc, char** argv) {
         for (u32 k = 0; k < 6; ++k) CHECK((px[(k * 4 + 1) * kW + 3] != 0) == want[k], "conditional rendering, case %u: %08X", k, px[(k * 4 + 1) * kW + 3]);
     }
 
-    { // 25c: the same pair of counts every picture: waited for the first time, and what was there before is used from then on
+    { // 25c: the same pair of counts every picture: drawn the first time, and what was there before is used from then on; nobody waits
         Rig r(&renderer);
         r.Setup(colours, 1.0f);
         r.Target(0xD5, true, kW * 4);
@@ -1833,7 +1833,7 @@ int main(int argc, char** argv) {
             r.Get(kTarget + (u64{21 + k * 4} * kW + 3) * 4, &px, 4);
             CHECK((px == ~0u) == (k < 2), "counts of the picture before, picture %u: %08x", k, px);
         }
-        CHECK(waited[0] == 1 && !waited[1] && !waited[2], "counts of the picture before: %llu %llu %llu waits", (unsigned long long)waited[0], (unsigned long long)waited[1], (unsigned long long)waited[2]);
+        CHECK(!waited[0] && !waited[1] && !waited[2], "counts of the picture before: %llu %llu %llu waits", (unsigned long long)waited[0], (unsigned long long)waited[1], (unsigned long long)waited[2]);
     }
 
     { // 26: batching (gpu/vk/device.h): work is recorded and submitted at synchronisation points. (a) a red clear

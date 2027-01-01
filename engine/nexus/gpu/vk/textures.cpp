@@ -603,7 +603,8 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
             if (sources.empty() && p.depth) { t.Own().format = VK_FORMAT_D32_SFLOAT; t.key = TextureCache::Key(as_id_, t.plan()); e = cache_->Find(t.key); }
         }
         const bool over_pieces = !at && !pieces.empty() && std::any_of(pieces.begin(), pieces.end(), [&](const auto& q) { return !surfaces_->DirtyOver(q).empty(); });
-        if (cache_ && (at ? surfaces_->in_place.Near(at) || !surfaces_->DirtyOver(at).empty() : over_pieces) && sources.empty() && !known && Tileable(p, dev_)) {
+        const bool film = at && e && e->initialised && l.total_bytes >= u64{512} << 10; // a large one that changes again and again (a film's pictures): the card fetches it itself
+        if (cache_ && (at ? film || surfaces_->in_place.Near(at) || !surfaces_->DirtyOver(at).empty() : over_pieces) && sources.empty() && !known && Tileable(p, dev_)) {
             // a program wrote it, or a target of another shape is over it: from there, on the device
             VkDeviceSize n = 0;
             for (u32 i = 0; i < l.levels; ++i) n += UploadBytes(p, l.level[i]) * l.layers;

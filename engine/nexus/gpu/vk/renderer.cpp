@@ -1003,7 +1003,7 @@ bool VulkanRenderer::BeforeAccess(AddressSpace& as, u64 gpu_addr, u64 size, Kind
         const auto from = std::chrono::steady_clock::now();
         if (!FlushBatch(flush_error_)) return false;
         std::lock_guard<std::mutex> g(waited_lock_);
-        const std::tuple key{std::string(kind == Kind::Read ? "to read " : kind == Kind::Write ? "to write over " : "to map ") + (reading_ == kCommands && as.reading ? as.reading : reading_) + " where a signal or a report is still to come", u64{0}, false};
+        const std::tuple key{std::string(kind == Kind::Read ? "to read " : kind == Kind::Write ? "to write over " : "to map ") + (reading_ == kCommands && as.reading ? as.reading : reading_) + " where a signal or a report is still to come: " + counters_.What(as, gpu_addr, end), u64{0}, false};
         if (waited_for_.size() < 256 || waited_for_.count(key)) {
             Waited& w = waited_for_[key];
             if (!w.times++) { char b[64]; std::snprintf(b, sizeof b, "; the first: %llu bytes at 0x%llx", static_cast<unsigned long long>(size), static_cast<unsigned long long>(gpu_addr)); w.first = b; }
@@ -2853,15 +2853,19 @@ bool VulkanRenderer::Blit(const BlitCall& b, AddressSpace& as, std::string& why)
 // Programs on the graphics card make the counts of later draws and launches, and the game copies them to where these look for them. Copied
 // by the processor, each of these copies would wait for all the work before it. The place is one of a program's writes from here on.
 // The same where one side is in several pieces of memory: as many copies, if the card has something in hand there at all.
-bool VulkanRenderer::CountedBefore(AddressSpace& as, u64 address, void* out) {
-    if (compared_.size() > 4096) compared_.clear();
-    const auto [it, fresh] = compared_.try_emplace(address, 0);
-    if (fresh || !dev_.busy() || !counters_.OnlySamples(as, address, address + 24) || InTheWay(as, address, 24, Kind::Read)) return false; // (the first time: waited for)
+bool VulkanRenderer::AsItWillBe(AddressSpace& as, u64 address, u32 bytes, void* out, u64 now, bool& samples) {
+    if (!dev_.busy() || !counters_.Pending(as, address, address + bytes) || InTheWay(as, address, bytes, Kind::Read)) return false;
+    if (surfaces_.any_dirty() && surfaces_.NewestMirror(as, address, bytes)) return false;
+    std::vector<u8> seen(bytes);
     const bool was = std::exchange(signalling_, true); // (nothing is waited for)
-    const bool ok = as.Read(address, out, 24);
+    const bool ok = as.Read(address, seen.data(), bytes);
     signalling_ = was;
-    ++it->second;
-    return ok;
+    if (compared_.size() > 4096) compared_.clear();
+    const auto known = compared_.find(address);
+    if (!ok || !counters_.Overlay(as, address, bytes, seen.data(), now, known != compared_.end(), samples)) return false;
+    if (samples && known == compared_.end()) compared_.emplace(address, 1);
+    std::memcpy(out, seen.data(), bytes);
+    return true;
 }
 bool VulkanRenderer::CopyPieces(u64 from, u64 to, u64 size, AddressSpace& as) {
     const auto in = as.Places(from, size), out = as.Places(to, size);

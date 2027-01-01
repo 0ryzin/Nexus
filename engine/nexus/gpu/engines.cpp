@@ -95,7 +95,10 @@ std::vector<Plain> PlainMethods(u32 cls) {
 namespace semaphore {
 bool Reduce(Gpu& gpu, AddressSpace& as, u64 addr, u32 payload, u32 op, bool is_signed) {
     u32 cur = 0;
-    if (!as.Read(addr, &cur, 4)) return false;
+    u64 to_come = 0;
+    const bool after = gpu.renderer && as.Find(addr) && as.Find(addr + 3) && gpu.renderer->ToCome(as, addr, 4, to_come); // (after a signal that is still to come there)
+    if (after) cur = static_cast<u32>(to_come);
+    else if (!as.Read(addr, &cur, 4)) return false;
     u32 r = cur;
     switch (op) {
     case 0: r = is_signed ? static_cast<u32>(std::min(static_cast<i32>(cur), static_cast<i32>(payload))) : std::min(cur, payload); break;
@@ -108,10 +111,14 @@ bool Reduce(Gpu& gpu, AddressSpace& as, u64 addr, u32 payload, u32 op, bool is_s
     case 7: r = (cur == 0 || cur > payload) ? payload : cur - 1; break; // DEC: wraps to the payload
     default: return false;
     }
-    if (!as.Write(addr, &r, 4)) return false;
-    gpu.semaphore_pages.Released(as, addr, 4);
-    gpu.MeetWaiting(as);
-    return true;
+    const auto write = [&gpu, &as, addr, r] {
+        if (!as.Write(addr, &r, 4)) return false;
+        gpu.semaphore_pages.Released(as, addr, 4);
+        gpu.MeetWaiting(as);
+        return true;
+    };
+    const u64 value = r;
+    return (after && gpu.renderer->Later(as, addr, 4, [write] { write(); }, &value)) || write();
 }
 static bool Later(Gpu& gpu, AddressSpace& as, u64 addr, u32 bytes, u64 value, std::function<void()> f) { return gpu.renderer && as.Find(addr) && as.Find(addr + bytes - 1) && gpu.renderer->Later(as, addr, bytes, std::move(f), &value); }
 static bool Release64Now(Gpu& gpu, AddressSpace& as, u64 addr, u64 payload, bool timestamp);
@@ -214,7 +221,7 @@ void Gpu::MeetWaiting(AddressSpace& as) {
 // clears, launches and copies are carried out. Modes: 0 never, 1 always, 2 when the value at the address
 // is not zero, 3 and 4 when two reports, at the address and 16 bytes on, are equal or are not (nouveau's
 // use of them for occlusion queries: the report before and the one after).
-const char* const kCountedBefore = "what is drawn only when enough of something else was seen goes by an earlier picture: nothing waits for the graphics card's counts";
+const char* const kCountedBefore = "what is drawn only when enough of something else was seen goes by an earlier picture, or is drawn, while the graphics card has not counted that yet: nothing waits for it";
 Exec RenderEnabled(const std::array<u32, 0x1000>& regs, u32 a, u32 override_method, Ctx& c, bool& on) {
     const u32 mode = regs[(a + 8) / 4] & 7, force = override_method ? regs[override_method / 4] & 3 : 0;
     if (force) { on = force == 1; return Exec::Done; }
@@ -223,12 +230,9 @@ Exec RenderEnabled(const std::array<u32, 0x1000>& regs, u32 a, u32 override_meth
     if (mode > 4) return c.Gap("render enable mode " + std::to_string(mode));
     const u64 addr = (u64{regs[a / 4] & 0xFF} << 32) | regs[(a + 4) / 4];
     u64 v[3] = {};
-    if (mode > 2 && c.gpu.renderer && c.gpu.renderer->CountedBefore(c.as, addr, v)) {
-        on = (v[0] == v[2]) == (mode == 3);
-        c.gpu.TellOnce(kCountedBefore);
-        return Exec::Done;
-    }
-    if (!c.as.Read(addr, v, mode == 2 ? 8 : 24)) return c.Gap("GPU channel error: render enable condition at unmapped GPU address " + Hex(addr));
+    bool samples = false;
+    if (c.gpu.renderer && c.gpu.renderer->AsItWillBe(c.as, addr, mode == 2 ? 8 : 24, v, c.gpu.clock_ns ? c.gpu.clock_ns() : 0, samples)) { if (samples) c.gpu.TellOnce(kCountedBefore); }
+    else if (!c.as.Read(addr, v, mode == 2 ? 8 : 24)) return c.Gap("GPU channel error: render enable condition at unmapped GPU address " + Hex(addr));
     on = mode == 2 ? v[0] != 0 : (v[0] == v[2]) == (mode == 3);
     return Exec::Done;
 }
@@ -2432,7 +2436,8 @@ bool TuringMmeDma(u32 method, u32 value, const std::array<u32, 0x1000>& regs, Am
         const bool queue = method == 0x560;
         if (value > 0x10000 || (!queue && (at >= s.data.size() || value > s.data.size() - at))) return wrong();
         std::vector<u32> w(value);
-        if (const AddressSpace::Reading what(c.as, "what a macro asks for"); value == 6 && c.gpu.renderer && c.gpu.renderer->CountedBefore(c.as, addr, w.data())) c.gpu.TellOnce(kCountedBefore);
+        bool samples = false;
+        if (const AddressSpace::Reading what(c.as, "what a macro asks for"); value && value <= 64 && c.gpu.renderer && c.gpu.renderer->AsItWillBe(c.as, addr, value * 4, w.data(), c.gpu.clock_ns ? c.gpu.clock_ns() : 0, samples)) { if (samples) c.gpu.TellOnce(kCountedBefore); }
         else if (value && !c.as.Read(addr, w.data(), size_t{value} * 4)) return unmapped("reads from");
         if (queue) params.insert(params.end(), w.begin(), w.end());
         else std::copy(w.begin(), w.end(), s.data.begin() + at);
