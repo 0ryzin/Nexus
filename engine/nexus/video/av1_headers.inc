@@ -564,18 +564,26 @@ struct Av1Decoder::Impl {
                     const i8* const refs = &f.mv_refs[static_cast<size_t>(y) * stride];
                     const Mv* const mvs = &f.mvs[static_cast<size_t>(y) * stride];
                     const int top = y & ~7, bottom = std::min(top + 8, h8);
-                    for (int x = 0; x < w8; ++x) {
+                    for (int x = 0; x < w8;) { // places beside each other are mostly of one block: together
                         const int ref = refs[x];
-                        if (ref <= INTRA_FRAME || !p.off[ref]) continue;
                         const Mv mv = mvs[x];
+                        int end = x + 1;
+                        if (ref <= INTRA_FRAME || !p.off[ref]) { while (end < w8 && refs[end] == ref) ++end; x = end; continue; }
+                        while (end < w8 && refs[end] == ref && mvs[end] == mv) ++end;
                         const int factor = p.factor[ref]; // (at most 31 x 16384, and a vector's part 4095: 32 bits are enough)
-                        const auto moved = [&](int at, int v) { // Round2Signed by 14, then 6 bits towards zero: and where that is
+                        const auto moved = [&](int v) { // Round2Signed by 14, then 6 bits towards zero
                             const int q = v * factor, d = std::min((std::abs(q) + 8192) >> 14, 16383) >> 6;
-                            return at + (q < 0 ? -sign * d : sign * d);
+                            return q < 0 ? -sign * d : sign * d;
                         };
-                        const int py = moved(y, mv.y), px = moved(x, mv.x), base = x & ~7;
-                        if (py < top || py >= bottom || px < std::max(base - 8, 0) || px >= std::min(base + 16, w8)) continue;
-                        j.field[static_cast<size_t>(py) * stride + static_cast<size_t>(px)] = {mv, p.off[ref]};
+                        const int py = y + moved(mv.y), by = moved(mv.x);
+                        if (py < top || py >= bottom) { x = end; continue; }
+                        Projected* const to = &j.field[static_cast<size_t>(py) * stride];
+                        const Projected what{mv, p.off[ref]};
+                        while (x < end) { // those of eight places have the same bounds
+                            const int base = x & ~7, last = std::min(end, base + 8), lo = std::max(x + by, std::max(base - 8, 0)), hi = std::min(last + by, std::min(base + 16, w8));
+                            for (int px = lo; px < hi; ++px) to[px] = what;
+                            x = last;
+                        }
                     }
                 }
             }
@@ -593,15 +601,21 @@ struct Av1Decoder::Impl {
         if (h.intra) return;
         bool before[8] = {};
         for (int r = 1; r < 8; ++r) before[r] = Dist(j.s, h.order_hints[r], h.order) < 0;
-        for (int y = 0; y < h8; ++y)
-            for (int x = 0; x < w8; ++x) {
-                const Block& b = *j.blocks[static_cast<size_t>(2 * y + 1) * static_cast<size_t>(j.stride4) + static_cast<size_t>(2 * x + 1)];
-                for (int k = 0; k < 2; ++k)
+        for (int y = 0; y < h8; ++y) {
+            Block* const* const row = &j.blocks[static_cast<size_t>(2 * y + 1) * static_cast<size_t>(j.stride4)];
+            Mv* const mvs = &f.mvs[static_cast<size_t>(y) * stride];
+            i8* const refs = &f.mv_refs[static_cast<size_t>(y) * stride];
+            for (int x = 0, end; x < w8; x = end) {
+                const Block& b = *row[2 * x + 1];
+                for (end = x + 1; end < w8 && row[2 * end + 1] == &b;) ++end;
+                for (int k = 1; k >= 0; --k) // (the second one counts, if it does)
                     if (b.ref[k] > INTRA_FRAME && before[b.ref[k]] && std::abs(b.mv[k].y) <= 4095 && std::abs(b.mv[k].x) <= 4095) {
-                        f.mvs[static_cast<size_t>(y) * stride + static_cast<size_t>(x)] = b.mv[k];
-                        f.mv_refs[static_cast<size_t>(y) * stride + static_cast<size_t>(x)] = b.ref[k];
+                        std::fill(mvs + x, mvs + end, b.mv[k]);
+                        std::fill(refs + x, refs + end, b.ref[k]);
+                        break;
                     }
             }
+        }
     }
 
     // ---- tiles ----

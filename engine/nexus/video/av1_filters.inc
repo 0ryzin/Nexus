@@ -95,21 +95,30 @@ private:
         const int sx = Sx(p), sy = Sy(p), i = p ? p + 1 : pass;
         const Buffer& buf = j_.cur[p];
         const ptrdiff_t st = buf.stride;
+        struct Run { int x = 0, count = 0, taps = 0, lvl = 0, limit = 0; }; // edges beside each other that are filtered alike: together
+        thread_local std::vector<Run> above, stand;
+        above.clear();
+        stand.clear();
         for (int r = row0; r < std::min(row0 + 16, h_.mi_rows); r += 1 << sy) {
             if (r * 4 >= h_.h || (pass && !r)) continue;
             const int row = r | sy;
             const u8* const tx = &j_.tx[p][static_cast<size_t>(row >> sy) * static_cast<size_t>(j_.stride4)];
-            struct { int x = 0, count = 0, taps = 0, lvl = 0, limit = 0; } run; // edges beside each other that are filtered alike: together
+            Run run;
             const int y = (r * 4) >> sy;
+            const auto one = [&](const Run& e, int at, int count) { d_.deblock(In(buf, e.x, at), pass ? st : 1, pass ? 1 : st, count, e.taps, e.limit, 2 * (e.lvl + 2) + e.limit, e.lvl >> 4, s_.bit_depth); };
             const auto filter = [&] {
-                if (run.count) d_.deblock(In(buf, run.x, y), pass ? st : 1, pass ? 1 : st, run.count, run.taps, run.limit, 2 * (run.lvl + 2) + run.limit, run.lvl >> 4, s_.bit_depth);
+                if (run.count) { if (pass) one(run, y, run.count); else stand.push_back(run); }
                 run.count = 0;
             };
-            for (int c = pass ? 0 : 1 << sx; c < h_.mi_cols; c += 1 << sx) {
+            for (int c = 0, next; c < h_.mi_cols; c = next) {
                 if (c * 4 >= h_.w) break;
                 const int col = c | sx, x = (c * 4) >> sx, t = tx[col >> sx];
                 const int size = pass ? Tx_Height[t] : Tx_Width[t];
-                if ((pass ? y : x) & (size - 1)) continue;
+                // (no edge within a transform: on to its end)
+                const int wide = pass ? Tx_Width[t] : size;
+                next = c + (x & (wide - 1) ? 1 : wide >> 2) * (1 << sx);
+                if ((pass ? y : x) & (size - 1) || (!pass && !c)) continue;
+                if (pass) next = c + (1 << sx);
                 const Block& b = At(row, col);
                 const int pr = pass ? row - (1 << sy) : row, pc = pass ? col : col - (1 << sx);
                 const Block& q = At(pr, pc);
@@ -126,11 +135,26 @@ private:
                 const int taps = n == 4 ? 4 : p ? 6 : n == 8 ? 8 : 14;
                 const int sh = h_.sharpness > 4 ? 2 : h_.sharpness > 0;
                 const int limit = h_.sharpness ? Clip3(1, 9 - h_.sharpness, lvl >> sh) : std::max(1, lvl >> sh);
-                if (!pass || run.count == 8 || run.x + run.count != x || run.taps != taps || run.lvl != lvl) filter();
+                if (!pass || run.count == 64 || run.x + run.count != x || run.taps != taps || run.lvl != lvl) filter();
                 if (!run.count) run = {x, 0, taps, lvl, limit};
                 run.count += 4;
             }
             filter();
+            if (pass) continue;
+            // Edges that stand: those of two rows of places together, where they are alike. In each row they go from left to right.
+            const bool second = (r - row0) >> sy & 1;
+            if (!second && r + (1 << sy) < std::min(row0 + 16, h_.mi_rows) && (r + (1 << sy)) * 4 < h_.h) { std::swap(stand, above); stand.clear(); continue; }
+            if (!second) above.clear();
+            const int lift = second ? 4 : 0;
+            size_t a = 0, b = 0;
+            while (a < above.size() || b < stand.size()) {
+                if (b == stand.size() || (a < above.size() && above[a].x < stand[b].x)) one(above[a], y - lift, 4), ++a;
+                else if (a == above.size() || stand[b].x < above[a].x) one(stand[b], y, 4), ++b;
+                else if (above[a].taps == stand[b].taps && above[a].lvl == stand[b].lvl) one(above[a], y - lift, 8), ++a, ++b;
+                else one(above[a], y - lift, 4), one(stand[b], y, 4), ++a, ++b;
+            }
+            above.clear();
+            stand.clear();
         }
     }
     static int W4x4(int s) { return Num_4x4_Blocks_Wide[s]; }

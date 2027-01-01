@@ -767,9 +767,11 @@ private:
         Lower(m);
         return m;
     }
-    void Push(const Mv& a, const Mv& k, bool comp, int weight) {
-        for (int i = 0; i < found_; ++i) if (stack_[i][0] == a && (!comp || stack_[i][1] == k)) { weight_[i] += weight; return; }
-        if (found_ < 8) { stack_[found_][0] = a; stack_[found_][1] = k; weight_[found_++] = weight; }
+    int Push(const Mv& a, const Mv& k, bool comp, int weight) { // where it is then; -1: nowhere
+        for (int i = 0; i < found_; ++i) if (stack_[i][0] == a && (!comp || stack_[i][1] == k)) { weight_[i] += weight; return i; }
+        if (found_ >= 8) return -1;
+        stack_[found_][0] = a; stack_[found_][1] = k; weight_[found_] = weight;
+        return found_++;
     }
     void AddRef(int r, int c, bool comp, int weight) {
         const Block& n = *At(r, c);
@@ -833,6 +835,8 @@ private:
         const auto one = [&](int v) { return static_cast<i16>(Clip3(-16383, 16383, static_cast<int>(Round2S(i64{v} * num * Div_Mult[den], 14)))); };
         return {one(p.mv.y), one(p.mv.x)};
     }
+    Projected projected_;   // what Temporal found last for this block, and where in the stack it is
+    int projected_at_ = -1;
     void Temporal(int dr, int dc, bool comp) {
         const int r = (r_ + dr) | 1, c = (c_ + dc) | 1;
         if (!Inside(r, c)) return;
@@ -840,6 +844,7 @@ private:
         if (here) zero_ctx_ = 1;
         const Projected& p = j_.field[static_cast<size_t>(r >> 1) * static_cast<size_t>(j_.stride4 >> 1) + static_cast<size_t>(c >> 1)];
         if (!p.offset) return;
+        if (p.offset == projected_.offset && p.mv == projected_.mv) { if (projected_at_ >= 0) weight_[projected_at_] += 2; return; } // (as the one before, mostly)
         Mv m[2];
         bool off = false;
         for (int k = 0; k < 1 + comp; ++k) {
@@ -848,7 +853,8 @@ private:
             off |= std::abs(m[k].y - global_[k].y) >= 16 || std::abs(m[k].x - global_[k].x) >= 16;
         }
         if (here) zero_ctx_ = off;
-        Push(m[0], m[1], comp, 2);
+        projected_ = p;
+        projected_at_ = Push(m[0], m[1], comp, 2);
     }
     void SortStack(int start, int end) {
         while (end > start) {
@@ -874,6 +880,7 @@ private:
         for (int i = 0; i < nearest; ++i) weight_[i] += 640;
         zero_ctx_ = 0;
         if (h_.use_ref_mvs) {
+            projected_.offset = 0;
             const int sw = w4_ >= 16 ? 4 : 2, sh = h4_ >= 16 ? 4 : 2;
             for (int y = 0; y < std::min(h4_, 16); y += sh) for (int x = 0; x < std::min(w4_, 16); x += sw) Temporal(y, x, comp);
             if (h4_ >= 2 && h4_ < 16 && w4_ >= 2 && w4_ < 16) {
