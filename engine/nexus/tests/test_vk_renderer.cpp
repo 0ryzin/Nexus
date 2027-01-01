@@ -1805,6 +1805,7 @@ int main(int argc, char** argv) {
         for (u32 k = 0; k < 3; ++k) { // seen in the first and the third picture: what the second and third do is the first's and the second's
             const u64 before = renderer.waits().report;
             r.Inc(0x1550, {0, 0, 1});
+            r.Inc(0x0D6C, {u32{kW} << 16, 4 << 16}); r.Inc(0x19D0, {0x3C}); // (something to wait for)
             report(kRep);
             if (k != 1) r.Draw();
             report(kRep + 16);
