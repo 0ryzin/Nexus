@@ -35,7 +35,109 @@ AV1_IN __m128i Load4(const u8* s) { i32 v; std::memcpy(&v, s, 4); return _mm_unp
 AV1_IN __m128i Load4(const u16* s) { return _mm_loadl_epi64(reinterpret_cast<const __m128i*>(s)); }
 AV1_IN __m128i Load4(const i16* s) { return _mm_loadl_epi64(reinterpret_cast<const __m128i*>(s)); }
 #endif
+#if defined(__AVX2__)
+AV1_IN __m256i Two(__m128i a, __m128i b) { return _mm256_inserti128_si256(_mm256_castsi128_si256(a), b, 1); }
+// By rows, up to four results, with the four factors in the middle (blocks this small have no others), two rows at a time. Every factor is even.
+AV1_IN void RowsOfFour(const u8* s, ptrdiff_t stride, const i16* f, int round, int h, i16* o, ptrdiff_t ostride) {
+    const __m256i mask = _mm256_setr_epi8(0, 1, 1, 2, 2, 3, 3, 4, 2, 3, 3, 4, 4, 5, 5, 6, 8, 9, 9, 10, 10, 11, 11, 12, 10, 11, 11, 12, 12, 13, 13, 14);
+    const auto pair = [&](int t) { return _mm_set1_epi16(static_cast<i16>(static_cast<u8>(f[t] / 2) | static_cast<u8>(f[t + 1] / 2) << 8)); };
+    const __m256i k = _mm256_broadcastsi128_si256(_mm_unpacklo_epi64(pair(2), pair(4))), add = _mm256_set1_epi16(static_cast<i16>(1 << (round - 1) >> 1));
+    const __m128i to = _mm_cvtsi32_si128(round - 1);
+    const auto at = [](const u8* p) AV1_LAMBDA { return _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p)); };
+    s -= 1;
+    for (; h > 0; h -= 2, s += 2 * stride, o += 2 * ostride) {
+        const __m256i m = _mm256_maddubs_epi16(_mm256_shuffle_epi8(_mm256_broadcastsi128_si256(_mm_unpacklo_epi64(at(s), h > 1 ? at(s + stride) : at(s))), mask), k);
+        const __m256i v = _mm256_sra_epi16(_mm256_add_epi16(_mm256_add_epi16(m, _mm256_shuffle_epi32(m, 0x4E)), add), to);
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(o), _mm256_castsi256_si128(v));
+        if (h > 1) _mm_storel_epi64(reinterpret_cast<__m128i*>(o + ostride), _mm256_extracti128_si256(v, 1));
+    }
+}
+// By columns, from words: the rows side by side in pairs, which the next rows use again. kPairs: 2 (the four factors in the middle), 3 (six) or 4.
+template <int kPairs> AV1_IN void ColumnsOfFour(const i16* s, ptrdiff_t stride, const i16* f, int round, int h, i16* o, ptrdiff_t ostride) {
+    const int first = 4 - kPairs; // the first factor that is used
+    __m256i k[kPairs], pairs[kPairs];
+    for (int t = 0; t < kPairs; ++t) k[t] = _mm256_broadcastsi128_si256(Pair(f[first + 2 * t], f[first + 2 * t + 1]));
+    const __m256i add = _mm256_set1_epi32(1 << round >> 1);
+    const __m128i to = _mm_cvtsi32_si128(round);
+    const auto at = [](const i16* p) AV1_LAMBDA { return _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p)); };
+    s += (first - 3) * stride;
+    __m128i last = at(s);
+    for (int t = 0; t + 1 < kPairs; ++t) { // rows 2t and 2t + 1, and 2t + 1 and 2t + 2
+        const __m128i b = at(s + stride), c = at(s + 2 * stride);
+        pairs[t] = Two(_mm_unpacklo_epi16(last, b), _mm_unpacklo_epi16(b, c));
+        last = c;
+        s += 2 * stride;
+    }
+    for (; h > 0; h -= 2, s += 2 * stride, o += 2 * ostride) {
+        const __m128i b = at(s + stride), c = h > 1 ? at(s + 2 * stride) : b;
+        pairs[kPairs - 1] = Two(_mm_unpacklo_epi16(last, b), _mm_unpacklo_epi16(b, c));
+        last = c;
+        __m256i v = add;
+        for (int t = 0; t < kPairs; ++t) v = _mm256_add_epi32(v, _mm256_madd_epi16(pairs[t], k[t]));
+        v = _mm256_sra_epi32(v, to);
+        v = _mm256_packs_epi32(v, v);
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(o), _mm256_castsi256_si128(v));
+        if (h > 1) _mm_storel_epi64(reinterpret_cast<__m128i*>(o + ostride), _mm256_extracti128_si256(v, 1));
+        for (int t = 0; t + 1 < kPairs; ++t) pairs[t] = pairs[t + 1];
+    }
+}
+template <int kPairs> AV1_IN void ColumnsOfEight(const i16* s, ptrdiff_t stride, const i16* f, int round, int h, i16* o, ptrdiff_t ostride) {
+    const int first = 4 - kPairs;
+    __m256i k[kPairs], pairs[2 * kPairs - 1]; // (every other one is used for a row)
+    for (int t = 0; t < kPairs; ++t) k[t] = _mm256_broadcastsi128_si256(Pair(f[first + 2 * t], f[first + 2 * t + 1]));
+    const __m256i add = _mm256_set1_epi32(1 << round >> 1);
+    const __m128i to = _mm_cvtsi32_si128(round);
+    const auto mixed = [](__m128i a, __m128i b) AV1_LAMBDA { return Two(_mm_unpacklo_epi16(a, b), _mm_unpackhi_epi16(a, b)); };
+    s += (first - 3) * stride;
+    __m128i last = Load8(s);
+    for (int t = 0; t < 2 * kPairs - 2; ++t) { const __m128i b = Load8(s += stride); pairs[t] = mixed(last, b); last = b; }
+    for (; h > 0; --h, o += ostride) {
+        const __m128i b = Load8(s += stride);
+        pairs[2 * kPairs - 2] = mixed(last, b);
+        last = b;
+        __m256i v = add;
+        for (int t = 0; t < kPairs; ++t) v = _mm256_add_epi32(v, _mm256_madd_epi16(pairs[2 * t], k[t]));
+        v = _mm256_sra_epi32(v, to);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(o), _mm_packs_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1)));
+        for (int t = 0; t < 2 * kPairs - 2; ++t) pairs[t] = pairs[t + 1];
+    }
+}
+template <int kPairs> AV1_IN void ColumnsOfSixteen(const i16* s, ptrdiff_t stride, const i16* f, int round, int h, i16* o, ptrdiff_t ostride) {
+    const int first = 4 - kPairs;
+    __m256i k[kPairs], lo[2 * kPairs - 1], hi[2 * kPairs - 1];
+    for (int t = 0; t < kPairs; ++t) k[t] = _mm256_broadcastsi128_si256(Pair(f[first + 2 * t], f[first + 2 * t + 1]));
+    const __m256i add = _mm256_set1_epi32(1 << round >> 1);
+    const __m128i to = _mm_cvtsi32_si128(round);
+    s += (first - 3) * stride;
+    __m256i last = Load16(s);
+    for (int t = 0; t < 2 * kPairs - 2; ++t) { const __m256i b = Load16(s += stride); lo[t] = _mm256_unpacklo_epi16(last, b); hi[t] = _mm256_unpackhi_epi16(last, b); last = b; }
+    for (; h > 0; --h, o += ostride) {
+        const __m256i b = Load16(s += stride);
+        lo[2 * kPairs - 2] = _mm256_unpacklo_epi16(last, b);
+        hi[2 * kPairs - 2] = _mm256_unpackhi_epi16(last, b);
+        last = b;
+        __m256i v = add, w = add;
+        for (int t = 0; t < kPairs; ++t) { v = _mm256_add_epi32(v, _mm256_madd_epi16(lo[2 * t], k[t])); w = _mm256_add_epi32(w, _mm256_madd_epi16(hi[2 * t], k[t])); }
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(o), _mm256_packs_epi32(_mm256_sra_epi32(v, to), _mm256_sra_epi32(w, to)));
+        for (int t = 0; t < 2 * kPairs - 2; ++t) { lo[t] = lo[t + 1]; hi[t] = hi[t + 1]; }
+    }
+}
+template <int kPairs> void Columns(const i16* s, ptrdiff_t stride, const i16* f, int round, int w, int h, i16* o, ptrdiff_t ostride) {
+    if (w >= 16) for (int x = 0; x < w; x += 16) ColumnsOfSixteen<kPairs>(s + x, stride, f, round, h, o + x, ostride);
+    else if (w == 8) ColumnsOfEight<kPairs>(s, stride, f, round, h, o, ostride);
+    else ColumnsOfFour<kPairs>(s, stride, f, round, h, o, ostride);
+}
+#endif
 template <class S> void Filter(const S* s, ptrdiff_t stride, ptrdiff_t step, const i16* f, int round, int w, int h, i16* o, ptrdiff_t ostride) {
+#if defined(__AVX2__)
+    // (two results wide: two more are written beside them, where there is room in every buffer of words)
+    if constexpr (std::is_same_v<S, i16>) if (step == stride && (w >= 8 || w == 4 || w == 2)) {
+        if (!f[0] && !f[7]) { if (!f[1] && !f[6]) Columns<2>(s, stride, f, round, w, h, o, ostride); else Columns<3>(s, stride, f, round, w, h, o, ostride); }
+        else Columns<4>(s, stride, f, round, w, h, o, ostride);
+        return;
+    }
+    if constexpr (sizeof(S) == 1) if (step == 1 && w <= 4 && round && !(f[0] | f[1] | f[6] | f[7]) && !((f[2] | f[3] | f[4] | f[5]) & 1)) return RowsOfFour(s, stride, f, round, h, o, ostride);
+#endif
     s -= 3 * step;
 #if defined(__SSE2__)
     const __m128i k[4] = {Pair(f[0], f[1]), Pair(f[2], f[3]), Pair(f[4], f[5]), Pair(f[6], f[7])}, add = _mm_set1_epi32(1 << round >> 1), sh = _mm_cvtsi32_si128(round);
