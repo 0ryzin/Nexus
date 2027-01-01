@@ -735,9 +735,35 @@ void Device::DestroyBufferNow(Buffer& b, std::shared_ptr<const void> owner) {
     }
     Release(b);
 }
+namespace { u64 NumberOf(VkBuffer b) { u64 n = 0; std::memcpy(&n, &b, sizeof b); return n; } }
+VkBufferView Device::TexelView(VkBuffer buffer, VkFormat format, VkDeviceSize offset, VkDeviceSize range, std::string& why) {
+    auto& of = texel_views_[NumberOf(buffer)];
+    if (of.size() > 8192) { // (a shared buffer, at ever other places)
+        Defer([this, old = std::move(of)] { for (const auto& [k, v] : old) f_.vkDestroyBufferView(device_, v, nullptr); });
+        of = {};
+    }
+    const ViewKey key{offset, range, static_cast<u32>(format)};
+    if (const auto it = of.find(key); it != of.end()) return it->second;
+    VkBufferViewCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};
+    bi.buffer = buffer;
+    bi.format = format;
+    bi.offset = offset;
+    bi.range = range;
+    VkBufferView v = VK_NULL_HANDLE;
+    if (const VkResult r = f_.vkCreateBufferView(device_, &bi, nullptr, &v); r) { why = std::string("vkCreateBufferView failed: ") + ResultName(r); return VK_NULL_HANDLE; }
+    of.emplace(key, v);
+    return v;
+}
+void Device::ForgetViews(VkBuffer b) { // (nothing uses it any more)
+    const auto it = texel_views_.find(NumberOf(b));
+    if (it == texel_views_.end()) return;
+    for (const auto& [k, v] : it->second) f_.vkDestroyBufferView(device_, v, nullptr);
+    texel_views_.erase(it);
+}
+
 void Device::Release(Buffer& b) {
     if (b.map) f_.vkUnmapMemory(device_, b.memory);
-    if (b.buffer) f_.vkDestroyBuffer(device_, b.buffer, nullptr);
+    if (b.buffer) { ForgetViews(b.buffer); f_.vkDestroyBuffer(device_, b.buffer, nullptr); }
     if (b.memory) f_.vkFreeMemory(device_, b.memory, nullptr);
     if (b.counted) b.counted->fetch_sub(b.size);
     b = Buffer{};

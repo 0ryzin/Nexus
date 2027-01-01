@@ -341,6 +341,15 @@ int main(int argc, char** argv) {
                 const u8* const bytes = reinterpret_cast<const u8*>(v.data());
                 for (u32 y = 0; y < rows; ++y) for (u32 x = 0; x < row; ++x) *r.Model(a.at + (pitch ? u64{y} * apart_by + x : a.bl.Offset(to.x + x, to.y + y, to.z))) = bytes[y * row + x];
                 std::snprintf(line, sizeof line, "with the commands: %u (%u,%u,%u), %u bytes x %u%s", ia, to.x, to.y, to.z, row, rows, pitch ? ", in rows" : "");
+            } else if (below(4) == 0) { // the copy engine, a run of elements of constants: a buffer that is cleared
+                const u32 comp = below(3) == 0 ? 2 : 4, times = comp == 2 ? 2 : 1 + below(2), word = below(2) ? below(0xFFFFFF) * 3 : 0;
+                const u32 value = comp == 2 ? (word & 0xFFFF) * 0x10001u : word, n = (4 + below(static_cast<u32>(a.bl.used()) - 4)) / (comp * times) * (comp * times);
+                if (!n) continue;
+                r.Inc(4, 0x0400, {0, 0, u32(a.at >> 32), u32(a.at), 0, 0, n / (comp * times), 1});
+                r.Inc(4, 0x0700, {value, value, 4u | (times > 1 ? 5u : 6u) << 4 | (comp - 1) << 16 | (times - 1) << 24});
+                r.Inc(4, 0x0300, {2u | 1u << 2 | 1u << 7 | 1u << 8 | 1u << 10});
+                for (u32 k = 0; k < n; k += 4) std::memcpy(r.Model(a.at + k), &value, 4);
+                std::snprintf(line, sizeof line, "cleared: %u, %u bytes of %08x", ia, n, value);
             } else { // the copy engine, a run of bytes
                 const u64 n = 4 + below(static_cast<u32>(std::min(a.bl.used(), b.bl.used()) - 4)) / 4 * 4;
                 if (!apart(a, b)) continue;

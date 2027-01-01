@@ -12,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "common/types.h"
@@ -165,6 +166,9 @@ public:
     // `host`: mapped. `read`: the processor reads what the device writes there. That memory should be cached: the first mappable kind of
     // most graphics cards is write-combined, good to write to and very slow to read.
     bool CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool host, Buffer& out, std::string& why, bool read = false);
+    // A view of texels in a buffer: made once and kept until the buffer goes (a game's draws name the same few hundred; each was made
+    // and destroyed for every draw). Null, with the reason, when the driver refuses. Only the renderer's thread.
+    VkBufferView TexelView(VkBuffer buffer, VkFormat format, VkDeviceSize offset, VkDeviceSize range, std::string& why);
     // A storage buffer with a device address over host memory, used in place (no copy): `host`
     // and `size` must be multiples of caps().host_import_align, and the memory must outlive the
     // buffer. Only host-coherent memory types are used. Needs caps().host_import.
@@ -345,6 +349,10 @@ private:
     void TrimChunks();
     VkDeviceSize chunk_used_ = 0;         // bytes of the last used chunk
     Pools<VkDescriptorPool> set_pools_;
+    struct ViewKey { u64 offset = 0, range = 0; u32 format = 0; bool operator==(const ViewKey&) const = default; };
+    struct ViewMix { size_t operator()(const ViewKey& k) const { const u64 h = (k.offset ^ k.range << 29 ^ u64{k.format} << 52) * 0x9E3779B97F4A7C15ull; return h ^ h >> 31; } };
+    std::unordered_map<u64, std::unordered_map<ViewKey, VkBufferView, ViewMix>> texel_views_; // by buffer
+    void ForgetViews(VkBuffer b);
     u32 pool_sets_ = 0;                   // sets taken from the last used pool
     bool in_pass_ = false;
     Pass pass_;

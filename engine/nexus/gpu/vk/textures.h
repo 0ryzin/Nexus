@@ -148,7 +148,8 @@ public:
     std::string Create(AddressSpace& as, std::map<std::vector<u32>, VkSampler>& samplers);
     // One texture by itself, of floats (TexturePool): "" or why it cannot be. Each tells what Create made of them.
     std::string AddPooled(const TextureDescriptors& d, const shader::ir::TexBinding& use, u32 number);
-    template <typename F> void Each(F&& f) const { for (const Tex& t : texs_) f(t.binding, t.view, t.sampler); }
+    template <typename F> void Each(F&& f) const { for (const Item& t : items_) f(t.binding, t.view, t.sampler); }
+    bool whole = false; // for a report: each texture is looked at for itself (Describe and the rest know only those)
     // Upload commands; the images end in SHADER_READ_ONLY_OPTIMAL for `dst_stages`.
     std::string RecordUpload(VkCommandBuffer cmd, VkPipelineStageFlags dst_stages);
     void AddLayoutBindings(std::vector<VkDescriptorSetLayoutBinding>& out) const;
@@ -160,14 +161,39 @@ public:
     std::string Describe() const; // for SceneLog: where they are, their formats and sizes
     void Recorded(); // after the operation: buffers that its programs read in place are noted
     bool uploads() const; // RecordUpload has something to record
-    size_t size() const { return texs_.size(); }
+    size_t size() const { return items_.size(); }
     u32 buffers() const; // how many are texel buffers (UNIFORM_TEXEL_BUFFER descriptors)
 
 private:
-    struct Tex {
+    // What is bound. Most are there as they were at the last draw (Quick): nothing more is needed for those.
+    struct Item {
         u32 binding = 0;
         VkShaderStageFlagBits stage = VK_SHADER_STAGE_VERTEX_BIT;
-        std::shared_ptr<const KnownTexture> known;
+        const KnownTexture* known = nullptr;
+        bool buffer = false;
+        VkImageView view = VK_NULL_HANDLE;
+        VkSampler sampler = VK_NULL_HANDLE;
+        VkBufferView buffer_view = VK_NULL_HANDLE; // (the device keeps it)
+    };
+    struct Planned final : PlannedTextures { // (ReadDescriptors::planned)
+        const TextureCache* cache = nullptr;
+        u64 as_id = 0;
+        const shader::CompiledShader* shader = nullptr;
+        std::vector<Item> items;
+        std::vector<std::shared_ptr<const KnownTexture>> known;
+        std::vector<std::string> notices;
+    };
+    bool Quick(Item& t, AddressSpace& as, u64 tick);
+    std::string BindBuffer(Item& t, AddressSpace& as);
+    std::vector<Item> items_;
+    std::vector<std::shared_ptr<const KnownTexture>> keep_;       // of the items
+    std::vector<std::shared_ptr<PlannedTextures>> planned_;       // the same
+    std::vector<AddressSpace::Place> read_;                       // texel buffers that are read where they are
+    std::vector<Device::Buffer> data_;                            // others' bytes
+    SurfaceCache::News news_;                                     // of the memory that the last one was in
+    struct Tex {
+        size_t item = 0;
+        const KnownTexture* known = nullptr;
         std::unique_ptr<TexturePlan> own; // the plan, when it became another one here
         const TexturePlan& plan() const { return own ? *own : known->plan; }
         TexturePlan& Own() { if (!own) own = std::make_unique<TexturePlan>(known->plan); return *own; }
@@ -187,10 +213,9 @@ private:
         std::vector<TextureSource> copies; // to be copied from render targets in RecordUpload
         std::vector<u64> key;     // of the cache entry
         MsTexture ms;             // multisampled: the cache entry's, or this operation's own
-        Device::Buffer data;      // a texel buffer's bytes, and its view
-        VkBufferView buffer_view = VK_NULL_HANDLE;
     };
-    std::string Find(Tex& t, const TextureDescriptors& d, const shader::ir::TexBinding& as_read, shader::AttrType kind, bool rect);
+    std::string Find(std::shared_ptr<const KnownTexture>& t, const TextureDescriptors& d, const shader::ir::TexBinding& as_read, shader::AttrType kind, bool rect);
+    void Put(u32 binding, VkShaderStageFlagBits stage, const KnownTexture& known) { Item i; i.binding = binding; i.stage = stage; i.known = &known; i.buffer = known.plan.buffer; items_.push_back(i); }
     // The dirty render targets `over` a texture as parts of it: false if one is not exactly some of its
     // levels and layers. For a depth texture the plan's format becomes the target's.
     std::string Plan(const u32 tic[8], const u32 tsc[8], const shader::ir::TexBinding& as_read, shader::AttrType kind, bool rect, KnownTexture& out);

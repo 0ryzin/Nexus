@@ -1804,6 +1804,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     // ---- textures and samplers: handle -> TIC and TSC indices -> descriptors -> plans ----
     reading_ = "texture handles and pointers";
     TextureSet texset(dev_, surfaces_.copier(), texture_cache_on_ ? &textures_ : nullptr, &surfaces_, as.id());
+    texset.whole = scene_.on();
     for (u32 j : slots)
         if (std::string e = texset.Add(*d.stages[j].shader, VkStage(d.stages[j].stage), d.regs, d.stages[j].cbufs.data(), as, -1, &d.stages[j].textures); !e.empty())
             return "renderer: " + e;
@@ -2463,23 +2464,27 @@ static std::pair<u64, u64> RangeOf(const RectSide& s, u32 row_bytes, u32 rows) {
 // Fantasy Resonance copies what a program has just made in each picture, and puts new texels into pictures that are being drawn to;
 // Ocarina of Time copies over pictures of other sizes. Each waited for all the work before it: 1 to 8 ms.)
 bool VulkanRenderer::MoveRect(const RectCopy& r, AddressSpace& as, std::string& why) {
-    if (!view_.available() || !dev_.caps().direct_images || !RectMover::Fits(r)) return false;
+    const auto no = [this](const char* w) { why_moved = w; return false; };
+    if (!view_.available() || !dev_.caps().direct_images) return no("the device cannot");
+    if (!RectMover::Fits(r)) return no("not in whole words");
     const auto [from_lo, from_hi] = r.data ? std::pair{u64{0}, u64{r.row_bytes} * r.rows} : RangeOf(r.src, r.row_bytes, r.rows);
     const auto [to_lo, to_hi] = RangeOf(r.dst, r.row_bytes, r.rows);
-    if (from_hi - from_lo > u64{256} << 20 || to_hi - to_lo > u64{256} << 20) return false;
+    if (from_hi - from_lo > u64{256} << 20 || to_hi - to_lo > u64{256} << 20) return no("too large");
     const AddressSpace::Place in = r.data ? AddressSpace::Place{} : as.Resolve(r.src.address + from_lo, from_hi - from_lo), out = as.Resolve(r.dst.address + to_lo, to_hi - to_lo);
-    if (!out || (!r.data && (!in || in.Overlaps(out)))) return false;
+    if (out && in && in.Overlaps(out)) return no("the two are in the same memory");
     Attach(as);
+    if (!out || (!r.data && !in)) return MoveInPieces(r, from_lo, from_hi, to_lo, to_hi, as, why);
     const u64 done = dev_.completed();
     const bool busy = batch_in_place_ && dev_.busy(), source = !r.data && ((surfaces_.any_dirty() && !surfaces_.DirtyOver(in).empty()) || (busy && uses_.Over(in, true, done)));
     const bool drawn = surfaces_.any_dirty() && !surfaces_.DirtyOver(out).empty();
-    if (!source && !drawn && !(busy && uses_.Over(out, false, done))) return false; // (nothing to wait for)
+    if (!source && !drawn && !(busy && uses_.Over(out, false, done))) return no("nothing to wait for");
     // (all of a picture from the game's memory: what was drawn there need not come back, see Overwritten)
-    if (!source && drawn && !r.dst.pitch && !r.dst.x && !r.dst.y && r.row_bytes == r.dst.bl.width_bytes && r.rows == r.dst.bl.height && r.dst.bl.depth <= 1) return false;
+    if (!source && drawn && !r.dst.pitch && !r.dst.x && !r.dst.y && r.row_bytes == r.dst.bl.width_bytes && r.rows == r.dst.bl.height && r.dst.bl.depth <= 1 &&
+        surfaces_.Under(as, r.dst.address, r.row_bytes, r.rows) && surfaces_.DirtyOver(out).size() == 1) return no("over a whole picture");
     // A few words at a time (constants): not without end, each parts the card's work before it from that after it; then one wait frees them all.
     // (Where a picture was drawn, the processor's way would bring all of that back first.)
-    if (r.data && !drawn && u64{r.row_bytes} * r.rows <= 4096 && ++small_moves_ > 64) return false;
-    if (!mover_.Ready()) return false;
+    if (r.data && !drawn && u64{r.row_bytes} * r.rows <= 4096 && ++small_moves_ > 64) return no("many small ones");
+    if (!mover_.Ready()) return no("the device cannot");
     dev_.BeginOperation();
     view_.BeginOperation();
     surfaces_.BeginOperation();
@@ -2498,11 +2503,11 @@ bool VulkanRenderer::MoveRect(const RectCopy& r, AddressSpace& as, std::string& 
             in_memory = true;
             return surfaces_.FlushPlace(in, &as).empty() && (from = view_.Reach(as, r.src.address + from_lo, from_hi - from_lo)) != 0;
         };
-        if (!reach()) return false;
+        if (!reach()) return no("where it comes from is out of the card's reach");
     }
     CachedSurface* const over = surfaces_.NewestMirror(as, r.dst.address + to_lo, to_hi - to_lo);
     if (over) { surfaces_.Uses(over); to = over->mirror.address + (r.dst.address + to_lo - over->address); }
-    else if (!surfaces_.FlushPlace(out, &as).empty() || !(to = view_.Reach(as, r.dst.address + to_lo, to_hi - to_lo))) { dev_.DestroyBuffer(staging); return false; }
+    else if (!surfaces_.FlushPlace(out, &as).empty() || !(to = view_.Reach(as, r.dst.address + to_lo, to_hi - to_lo))) { dev_.DestroyBuffer(staging); return no("where it goes is out of the card's reach"); }
     if (in_memory && !(from = view_.Find(r.src.address + from_lo, from_hi - from_lo))) return false; // (the table may be new)
     RectCopy c = r;
     if (r.data) { c.src = RectSide{}; c.src.pitch_bytes = r.row_bytes; }
@@ -2515,6 +2520,64 @@ bool VulkanRenderer::MoveRect(const RectCopy& r, AddressSpace& as, std::string& 
         if (over->address != r.dst.address) over->writes_shape = CachedSurface::kMixed;
         surfaces_.WroteMirror(over);
     } else CopiedTo(as, r.dst.address + to_lo, to_hi - to_lo, out);
+    ++rect_moves_;
+    return true;
+}
+
+// The same where one of the two is in several pieces of memory: put together in a buffer of the card, moved there, and back to the pieces.
+bool VulkanRenderer::MoveInPieces(const RectCopy& r, u64 from_lo, u64 from_hi, u64 to_lo, u64 to_hi, AddressSpace& as, std::string& why) {
+    const auto no = [this](const char* w) { why_moved = w; return false; };
+    const u64 n_in = from_hi - from_lo, n_out = to_hi - to_lo;
+    if ((n_in | n_out | from_lo | to_lo) & 3 || n_in + n_out > u64{48} << 20 || !mover_.Ready()) return no("in several pieces");
+    const auto in = r.data ? std::vector<AddressSpace::Place>{} : as.Places(r.src.address + from_lo, n_in), out = as.Places(r.dst.address + to_lo, n_out);
+    const auto all = [](const std::vector<AddressSpace::Place>& v, u64 size) { u64 n = 0; for (const auto& p : v) n += p.hi - p.lo; return n == size; };
+    if ((!r.data && !all(in, n_in)) || !all(out, n_out)) return no("in several pieces, with holes");
+    for (const auto& a : in) for (const auto& b : out) if (a.Overlaps(b)) return no("the two are in the same memory");
+    const u64 done = dev_.completed();
+    const auto busy = [&](const std::vector<AddressSpace::Place>& v, bool read) {
+        for (const auto& p : v) if ((surfaces_.any_dirty() && !surfaces_.DirtyOver(p).empty()) || (batch_in_place_ && dev_.busy() && uses_.Over(p, read, done))) return true;
+        return false;
+    };
+    if (!busy(in, true) && !busy(out, false)) return no("nothing to wait for");
+    for (const auto* v : {&in, &out}) for (const auto& p : *v) if (surfaces_.any_dirty() && !surfaces_.FlushPlace(p, &as).empty()) return no("what was drawn there does not come back");
+    dev_.BeginOperation();
+    view_.BeginOperation();
+    surfaces_.BeginOperation();
+    struct Piece { VkBuffer buffer; VkDeviceSize offset, size, at; u64 address; AddressSpace::Place place; };
+    std::vector<Piece> parts[2];
+    for (const int k : {0, 1}) {
+        u64 at = 0;
+        for (const auto& p : k ? out : in) { const u64 n = p.hi - p.lo; parts[k].push_back({VK_NULL_HANDLE, 0, n, at, (k ? r.dst.address + to_lo : r.src.address + from_lo) + at, p}); at += n; }
+        for (Piece& p : parts[k]) if (!view_.Reach(as, p.address, p.size, p.buffer, p.offset)) return no("in several pieces, out of the card's reach");
+    }
+    for (auto& v : parts) for (Piece& p : v) if (!view_.Find(p.address, p.size, p.buffer, p.offset)) return no("in several pieces, out of the card's reach"); // (the table may be new)
+    Device::Buffer a, b;
+    if (!dev_.Transient(n_in, 256, a, why)) return false;
+    if (!dev_.Transient(n_out, 256, b, why)) { dev_.DestroyBuffer(a); return false; }
+    RectCopy c = r;
+    if (r.data) { c.src = RectSide{}; c.src.pitch_bytes = r.row_bytes; std::memcpy(a.map, r.data, n_in); }
+    const bool ok = a.address && b.address && dev_.Record([&](VkCommandBuffer cmd) {
+        const Functions& f = dev_.fn();
+        VkMemoryBarrier m{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        m.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        m.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &m, 0, nullptr, 0, nullptr);
+        for (const Piece& p : parts[0]) { const VkBufferCopy x{p.offset, a.offset + p.at, p.size}; f.vkCmdCopyBuffer(cmd, p.buffer, a.buffer, 1, &x); }
+        for (const Piece& p : parts[1]) { const VkBufferCopy x{p.offset, b.offset + p.at, p.size}; f.vkCmdCopyBuffer(cmd, p.buffer, b.buffer, 1, &x); } // (what is beside the rectangle)
+        mover_.Record(cmd, c, a.address - from_lo, b.address - to_lo);
+        f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &m, 0, nullptr, 0, nullptr);
+        for (const Piece& p : parts[1]) { const VkBufferCopy x{b.offset + p.at, p.offset, p.size}; f.vkCmdCopyBuffer(cmd, b.buffer, p.buffer, 1, &x); }
+        m.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        m.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &m, 0, nullptr, 0, nullptr);
+    }, why);
+    dev_.DestroyBuffer(a);
+    dev_.DestroyBuffer(b);
+    if (!ok) return false;
+    if (!batch_in_place_) uses_.Clear();
+    batch_in_place_ = true;
+    for (const Piece& p : parts[0]) NoteInPlace(p.place, false);
+    for (const Piece& p : parts[1]) CopiedTo(as, p.address, p.size, p.place);
     ++rect_moves_;
     return true;
 }
@@ -2831,6 +2894,37 @@ bool VulkanRenderer::CopyBytes(u64 from, u64 to, u64 size, AddressSpace& as) {
     ++byte_copies_;
     return true;
 }
+bool VulkanRenderer::FillBytes(u64 to, u64 size, u32 word, AddressSpace& as) {
+    if (!view_.available() || !dev_.caps().direct_images || !size || (size | to) & 3) return false;
+    const AddressSpace::Place out = as.Resolve(to, size);
+    if (!out) return false;
+    Attach(as);
+    const bool drawn = surfaces_.any_dirty() && !surfaces_.DirtyOver(out).empty();
+    if (!drawn && !(batch_in_place_ && dev_.busy() && uses_.Over(out, false, dev_.completed()))) return false; // (nothing to wait for)
+    dev_.BeginOperation();
+    view_.BeginOperation();
+    surfaces_.BeginOperation();
+    VkBuffer b = VK_NULL_HANDLE;
+    VkDeviceSize at = 0;
+    CachedSurface* const over = surfaces_.NewestMirror(as, to, size);
+    if (over) { surfaces_.Uses(over); b = over->mirror.buffer; at = over->mirror.offset + (to - over->address); }
+    else if (!surfaces_.FlushPlace(out, &as).empty() || !view_.Reach(as, to, size, b, at)) return false;
+    std::string why;
+    if (at & 3 || !dev_.Record([&](VkCommandBuffer cmd) {
+        const Functions& f = dev_.fn();
+        VkMemoryBarrier m{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        m.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        m.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &m, 0, nullptr, 0, nullptr);
+        f.vkCmdFillBuffer(cmd, b, at, size, word);
+        m.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        m.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &m, 0, nullptr, 0, nullptr);
+    }, why)) return false;
+    if (over) { over->writes_shape = CachedSurface::kMixed; surfaces_.WroteMirror(over); } else CopiedTo(as, to, size, out);
+    ++fills_;
+    return true;
+}
 // The game's memory [to, to + size) gets new bytes from the copy just recorded.
 void VulkanRenderer::CopiedTo(AddressSpace& as, u64 to, u64 size, const AddressSpace::Place& out) {
     if (!batch_in_place_) uses_.Clear();
@@ -2903,6 +2997,7 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
     // resources
     std::string why;
     TextureSet texset(dev_, surfaces_.copier(), texture_cache_on_ ? &textures_ : nullptr, &surfaces_, as.id());
+    texset.whole = scene_.on();
     if (std::string e = texset.Add(sh, VK_SHADER_STAGE_COMPUTE_BIT, c.regs, c.cbufs.data(), as, c.sampler_via_header ? 1 : 0, &c.textures); !e.empty())
         return "renderer: " + e;
     GlobalWindows gw(dev_, &view_);
@@ -2949,10 +3044,14 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
     VkBuffer grid_buffer = VK_NULL_HANDLE;
     VkDeviceSize grid_offset = 0;
     if (c.indirect && (!ReadDirectly(as, c.indirect, c.indirect_packed ? c.indirect_packed : 12, grid_buffer, grid_offset) || (!c.indirect_packed && grid_offset % 4))) { cleanup(); return needed("it is not in one piece for the card"); }
+    VkBuffer third_buffer = grid_buffer;
+    VkDeviceSize third_offset = grid_offset + 6;
+    if (c.indirect_third && !ReadDirectly(as, c.indirect_third, 2, third_buffer, third_offset)) { cleanup(); return needed("its third number is not where the card can read it"); }
     Device::Buffer grid_words; // three words, made of what is packed there
     if (c.indirect_packed) {
         if (!dev_.Transient(12, 16, grid_words, why)) return fail(why);
-        const u32 words[3] = {0, 0, c.grid[2]};
+        const bool all = c.indirect_packed == 8 || c.indirect_third;
+        const u32 words[3] = {0, 0, all ? 0 : c.grid[2]};
         std::memcpy(grid_words.map, words, sizeof words);
     }
     if (!sh.global_hints.empty()) FillHints(sh, gw, images.words);
@@ -2995,8 +3094,9 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
             mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
             mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
             f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
-            const VkBufferCopy to[2] = {{grid_offset, grid_words.offset, 6}, {grid_offset + 6, grid_words.offset + 8, 2}}; // 32 and 16 bits; 16 more
-            f.vkCmdCopyBuffer(cmd, grid_buffer, grid_words.buffer, c.indirect_packed == 8 ? 2 : 1, to);
+            const VkBufferCopy to[2] = {{grid_offset, grid_words.offset, 6}, {third_offset, grid_words.offset + 8, 2}}; // 32 and 16 bits; 16 more
+            f.vkCmdCopyBuffer(cmd, grid_buffer, grid_words.buffer, 1, &to[0]);
+            if (c.indirect_packed == 8 || c.indirect_third) f.vkCmdCopyBuffer(cmd, third_buffer, grid_words.buffer, 1, &to[1]);
             mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
             mb.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
             f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);

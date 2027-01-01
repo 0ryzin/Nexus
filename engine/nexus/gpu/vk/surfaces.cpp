@@ -599,6 +599,7 @@ void SurfaceCache::MarkDirty(CachedSurface* s) {
     s->dirty = true;
     if (on_dirty) on_dirty();
     dirty_.push_back(s);
+    dirty_spans_.push_back({s->address, s->address + s->bytes, s->as_id, s});
     ++became_dirty_;
     dirty_places_.push_back({s->place, s});
     dirty_at_.Add(s->address, s->address + s->bytes);
@@ -619,21 +620,25 @@ void SurfaceCache::Clean(CachedSurface* s) {
     s->dirty = false;
     ++left_;
     std::erase(dirty_, s);
+    std::erase_if(dirty_spans_, [s](const Span& d) { return d.s == s; });
     std::erase_if(dirty_places_, [s](const auto& d) { return d.second == s; });
     dirty_at_.Remove(s->address, s->address + s->bytes);
     if (!s->place && s->pieces.empty()) --placeless_; else s->AnyPlace([&](const AddressSpace::Place& p) { dirty_in_.Remove(p.lo, p.hi); return false; });
 }
 
+CachedSurface* SurfaceCache::Under(const AddressSpace& as, u64 address, u64 row_bytes, u32 rows) const {
+    if (flushing_ || !dirty_at_.Maybe(address, address + 1)) return nullptr;
+    for (CachedSurface* s : dirty_)
+        if (s->address == address && s->as_id == as.id() && !s->raw && !s->is_depth && s->layers.count == 1 && s->cell.samples() == 1 && u64{s->width} * s->color.bpp == row_bytes && s->height <= rows) return s;
+    return nullptr;
+}
 void SurfaceCache::Overwritten(const AddressSpace& as, u64 address, u64 row_bytes, u32 rows) {
-    if (flushing_ || !dirty_at_.Maybe(address, address + 1)) return;
-    for (CachedSurface* s : dirty_) {
-        if (s->address != address || s->as_id != as.id() || s->raw || s->is_depth || s->layers.count != 1 || s->cell.samples() != 1 || u64{s->width} * s->color.bpp != row_bytes || s->height > rows) continue;
-        Clean(s);
-        s->known = false;
-        s->shadow.clear();
-        ++overwritten;
-        return;
-    }
+    CachedSurface* const s = Under(as, address, row_bytes, rows);
+    if (!s) return;
+    Clean(s);
+    s->known = false;
+    s->shadow.clear();
+    ++overwritten;
 }
 
 std::vector<CachedSurface*> SurfaceCache::DirtyOver(const AddressSpace::Place& p, const CachedSurface* except) const {
@@ -729,8 +734,8 @@ std::string SurfaceCache::Sizes(const AddressSpace& as, u32 format) const {
 std::string SurfaceCache::Flush(AddressSpace& as, u64 lo, u64 hi) {
     if (dirty_.empty() || flushing_ || !dirty_at_.Maybe(lo, hi)) return {};
     std::vector<CachedSurface*> list;
-    for (CachedSurface* s : dirty_)
-        if (s->as_id == as.id() && s->address < hi && lo < s->address + s->bytes) list.push_back(s);
+    for (const Span& d : dirty_spans_)
+        if (d.lo < hi && lo < d.hi && d.as_id == as.id()) list.push_back(d.s);
     return WriteBack(list);
 }
 std::string SurfaceCache::Synchronise(AddressSpace& as) {
@@ -1063,8 +1068,10 @@ std::string SurfaceCache::BackMostFor() const {
 CachedSurface* SurfaceCache::NewestMirror(const AddressSpace& as, u64 address, u64 size) const {
     CachedSurface* found = nullptr;
     if (!dirty_at_.Maybe(address, address + size)) return found;
-    for (CachedSurface* s : dirty_) {
-        if (s->as_id != as.id() || s->address >= address + size || address >= s->address + s->bytes) continue;
+    const u64 end = address + size, id = as.id();
+    for (const Span& d : dirty_spans_) {
+        if (d.lo >= end || address >= d.hi || d.as_id != id) continue;
+        CachedSurface* const s = d.s;
         if (found || !s->raw || address < s->address || address + size > s->address + s->bytes) return nullptr;
         found = s;
     }
@@ -1076,8 +1083,7 @@ CachedSurface* SurfaceCache::NewestMirror(const AddressSpace& as, u64 address, u
         return found;
     }
     const AddressSpace::Place p{found->place.memory, found->place.lo + (address - found->address), found->place.lo + (address - found->address) + size};
-    for (const CachedSurface* s : dirty_) if (s != found && s->Over(p)) return nullptr;
-    return found;
+    return EachDirtyOver(p, [found](const CachedSurface* s) { return s == found; }) ? found : nullptr;
 }
 
 void SurfaceCache::DropMirror(CachedSurface* s) {

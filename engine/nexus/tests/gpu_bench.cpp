@@ -190,7 +190,7 @@ struct Bench {
         Inc(0x1538, {1}); Inc(0x12CC, {1}); Inc(0x12E8, {1});             // depth target, test and writes on
         Inc(0x0D80, {Fb(0.1f), Fb(0.2f), Fb(0.3f), Fb(1), Fb(1)}); Inc(0x0DA0, {0}); Inc(0x10F8, {0});
         Inc(0x19D0, {0x3F});
-        for (u32 i = 0; i < draws; ++i) { Handle(launches ? 32 + (i * 7 + frame) % kMany : i % 16); Vertices(kVerts + i * 96, 96); if (launches) { Inc(0x238C, {0x40, i, frame, i, i}); Handles(i + frame % 8); } Draw(); if (launches && i * launches / draws != (i + 1) * launches / draws) Launch(i * launches / draws); if (signals && i % std::max(draws / signals, 1u) == 0) Signal(); }
+        for (u32 i = 0; i < draws; ++i) { Handle(launches ? 32 + (i * 7 + frame % 4) % kMany : i % 16); Vertices(kVerts + i * 96, 96); if (launches) { Inc(0x238C, {0x40, i, frame, i, i}); Handles(i + frame % 4); } Draw(); if (launches && i * launches / draws != (i + 1) * launches / draws) Launch(i * launches / draws); if (signals && i % std::max(draws / signals, 1u) == 0) Signal(); }
         Target(kScreen);
         Inc(0x1538, {0}); Inc(0x12CC, {0}); Inc(0x12E8, {0});
         Handle(16); Vertices(kVerts + u64{draws} * 96, 96); Draw();

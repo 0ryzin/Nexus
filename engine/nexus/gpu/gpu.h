@@ -400,12 +400,18 @@ public:
         if (put_.size() >= 48) put_.erase(put_.begin());
         put_.push_back({at, size, from});
     }
-    // `packed`: 0 three words; else the bytes that came in one piece: 6, the first two numbers (the third is in the description); 8, all three.
-    u64 GridFromCard(u64 at, u32& packed) const {
+    // `packed`: 0 three words; else the bytes that came in one piece: 6, the first two numbers (the third is in the description, or, with
+    // `third`, the card brought its two bytes from there by themselves); 8, all three.
+    u64 GridFromCard(u64 at, u32& packed, u64& third) const {
         u64 from[3] = {};
         packed = 0;
+        third = 0;
         for (const Put& p : put_) {
-            if (p.at == at && (p.size == 6 || p.size == 8)) { packed = static_cast<u32>(p.size); return p.from; }
+            if (p.at == at && (p.size == 6 || p.size == 8)) {
+                packed = static_cast<u32>(p.size);
+                if (packed == 6) for (const Put& z : put_) if (z.at == at + 6 && z.size >= 2) third = z.from;
+                return p.from;
+            }
             if (p.at == at && p.size == 4) from[0] = p.from;
             if (p.at == at + 4 && (p.size == 4 || p.size == 2)) from[1] = p.from;
             if (p.at == at + 6 && (p.size == 4 || p.size == 2)) from[2] = p.from;

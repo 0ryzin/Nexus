@@ -83,7 +83,8 @@ struct ComputeCall {
     bool sampler_via_header = false;               // QMD SAMPLER_INDEX: VIA_HEADER_INDEX
     // Not 0: only the graphics card knows the grid, three words there (`grid` is 1, 1, 1 then). Dispatch answers kNotIndirect when it cannot take it so.
     u64 indirect = 0;
-    u32 indirect_packed = 0; // Gpu::GridFromCard; with 6, grid[2] is as it will be
+    u32 indirect_packed = 0; // Gpu::GridFromCard; with 6, grid[2] is as it will be, unless `indirect_third` says where its two bytes are
+    u64 indirect_third = 0;
 };
 
 // A copy of the 2D engine between whole texels: a rectangle of one surface to a rectangle of another.
@@ -191,6 +192,9 @@ public:
     // uses: there. False when none of that is so, or not possible: the caller copies.
     virtual bool CopyRect(const RectCopy& r, AddressSpace& as, std::string& why) { (void)r; (void)as; (void)why; return false; }
     virtual bool CopyBytes(u64 from, u64 to, u64 size, AddressSpace&) { (void)from; (void)to; (void)size; return false; }
+    // The same with one word again and again (`size` and `to` in whole words): buffers that are cleared.
+    virtual bool FillBytes(u64 to, u64 size, u32 word, AddressSpace& as) { (void)to; (void)size; (void)word; (void)as; return false; }
+    const char* why_moved = ""; // why the last CopyRect was left to the processor, for the log
     // The caller is about to write every texel of a picture there: what the renderer has of it need not go to guest memory first.
     virtual void Overwritten(AddressSpace&, u64 address, u64 row_bytes, u32 rows) { (void)address; (void)row_bytes; (void)rows; }
     // Carries out a copy on the device when its source is newer there than in guest memory. False: it has not (the

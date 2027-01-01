@@ -271,6 +271,10 @@ Exec InlineToMemory::Flush(const std::array<u32, 0x1000>& regs, Ctx& c) {
     const u64 dst = (u64{R(0x188) & 0xFF} << 32) | R(0x18C);
     c.gpu.PutThere(dst, u64{line} * lines, 0);
     std::string why;
+    const auto tell = [&](u64 bytes) { // (what the processor then waits for)
+        if (c.gpu.renderer && c.gpu.renderer->OnTheCard(c.as, dst, std::min<u64>(bytes, 4096)))
+            c.gpu.TellOnce(std::string("data that comes with the commands is written by the processor over what the graphics card works on, which it waits for: ") + (bytes > 4096 ? "much" : "a little") + ": " + c.gpu.renderer->why_moved);
+    };
     RectCopy r;
     r.dst.address = dst;
     r.row_bytes = line;
@@ -280,6 +284,7 @@ Exec InlineToMemory::Flush(const std::array<u32, 0x1000>& regs, Ctx& c) {
         r.dst.pitch_bytes = R(0x190);
         if (c.gpu.renderer && (lines == 1 || R(0x190) >= line) && c.gpu.renderer->CopyRect(r, c.as, why)) return Finish(regs, c);
         if (!why.empty()) return c.Gap("inline-to-memory: " + why);
+        tell(u64{line} * lines);
         for (u32 y = 0; y < lines; ++y)
             if (!c.as.Write(dst + u64{y} * R(0x190), data_.data() + u64{y} * line, line))
                 return c.Gap("GPU channel error: inline-to-memory write to unmapped GPU address " + Hex(dst + u64{y} * R(0x190)));
@@ -298,6 +303,7 @@ Exec InlineToMemory::Flush(const std::array<u32, 0x1000>& regs, Ctx& c) {
         r.dst.x = x0; r.dst.y = y0; r.dst.z = z;
         if (c.gpu.renderer && c.gpu.renderer->CopyRect(r, c.as, why)) return Finish(regs, c);
         if (!why.empty()) return c.Gap("inline-to-memory: " + why);
+        tell(u64{line} * lines);
         if (c.gpu.renderer && !x0 && !y0 && !z && line == s.width_bytes && lines == s.height) c.gpu.renderer->Overwritten(c.as, dst, line, lines);
         if (!WriteRect(c.as, dst, s, {x0, y0, z, line, lines}, data_.data())) return c.Gap("GPU channel error: inline-to-memory write to unmapped GPU memory (surface " + Hex(dst) + ")");
     }
@@ -560,6 +566,72 @@ std::string Told(Gpu& gpu, std::string answer) {
 // renderer, which names the reason.) The program is then compiled again with them.
 // A binding that holds no texture the program can read: games leave them where the program's path does not
 // go, so it reads as zeros, and is told once.
+// The same for a program whose textures (every word of their headers and samplers) are those of an earlier draw: what came of them then,
+// without working any of it out again. Most draws of a game are so.
+struct StageMemo final : TextureMemo {
+    std::shared_ptr<const shader::CompiledShader> first, last; // as it was compiled without knowing them, and with
+    std::array<u32, shader::kVaryingWords> missing{};
+    u64 space = 0;
+    std::vector<u32> words;
+};
+class StageMemos {
+public:
+    static constexpr u32 kPlaces = 4096;
+    // Reads the textures of `sh` into `words_`; false: they cannot all be read, or it has too many.
+    bool Read(const shader::CompiledShader& sh, const u32* regs, const ConstantBufferBinding* cbufs, AddressSpace& as, int sampler_via_header, const std::array<u32, shader::kVaryingWords>& missing) {
+        ready_ = false;
+        if ((sh.textures.empty() && sh.images.empty()) || sh.textures.size() > 48 || sh.images.size() > 16 || sh.uses_pool) return false;
+        words_.resize(sh.textures.size() * 16 + sh.images.size() * 8);
+        CloseReads close(as);
+        u32* to = words_.data();
+        for (const auto& [handle, use] : sh.textures) {
+            why_.clear();
+            if (!ReadTextureDescriptors(regs, cbufs, sh.handle_exprs, close, handle, scratch_, why_, sampler_via_header)) return false;
+            std::memcpy(to, scratch_.tic, 32);
+            std::memcpy(to + 8, scratch_.tsc, 32);
+            to += 16;
+        }
+        for (const auto& u : sh.images) {
+            if (!ReadTextureHeader(regs, cbufs, sh.handle_exprs, as, u.handle, to, why_)) return false;
+            to += 8;
+        }
+        u64 h = reinterpret_cast<uintptr_t>(&sh) ^ as.generation() * 0x9E3779B97F4A7C15ull;
+        for (size_t k = 0; k < words_.size(); k += 2) { u64 w; std::memcpy(&w, &words_[k], 8); h = (h ^ w) * 0xBF58476D1CE4E5B9ull; h ^= h >> 29; }
+        for (const u32 m : missing) h = (h ^ m) * 0x9E3779B97F4A7C15ull;
+        place_ = static_cast<u32>(h >> 40) & (kPlaces - 1);
+        missing_ = missing;
+        space_ = as.generation() ^ u64{as.id()} << 44;
+        shader_ = &sh;
+        return ready_ = true;
+    }
+    std::shared_ptr<StageMemo> Find() const {
+        if (!ready_ || places_.empty()) return nullptr;
+        const auto& m = places_[place_];
+        return m && m->first.get() == shader_ && m->space == space_ && m->missing == missing_ && m->words == words_ ? m : nullptr;
+    }
+    std::shared_ptr<StageMemo> Keep(std::shared_ptr<const shader::CompiledShader> first, std::shared_ptr<const shader::CompiledShader> last) {
+        if (!ready_) return nullptr;
+        if (places_.empty()) places_.resize(kPlaces);
+        auto m = std::make_shared<StageMemo>();
+        m->first = std::move(first);
+        m->last = std::move(last);
+        m->missing = missing_;
+        m->space = space_;
+        m->words = words_;
+        return places_[place_] = std::move(m);
+    }
+private:
+    bool ready_ = false;
+    u32 place_ = 0;
+    u64 space_ = 0;
+    const shader::CompiledShader* shader_ = nullptr;
+    std::array<u32, shader::kVaryingWords> missing_{};
+    std::vector<u32> words_;
+    TextureDescriptors scratch_;
+    std::string why_;
+    std::vector<std::shared_ptr<StageMemo>> places_;
+};
+
 void TextureTypes(Gpu& gpu, shader::StageInterface& iface, const shader::CompiledShader& sh, const u32* regs, const ConstantBufferBinding* cbufs, AddressSpace& as,
                   int sampler_via_header, ReadDescriptors& read) {
     read.of.clear();
@@ -859,7 +931,6 @@ private:
             return piece ? c.gpu.shader_cache->GetOrLater(stage, code, iface, hash, !scenery) : c.gpu.shader_cache->Get(stage, code, iface, hash);
         };
         static const char* kSlot[6] = {"vertex A", "vertex", "tessellation init", "tessellation", "geometry", "pixel"};
-        std::string summary;
         std::vector<u8> program_a; // vertex program A
         decltype(shader::CompiledShader::generic_outputs) written{}; // by the program before
         std::map<u32, u32> first_constants;
@@ -1051,18 +1122,26 @@ private:
             if (!st.shader->Ok()) return c.Gap("draw: " + std::string(kSlot[j]) + " program at " + Hex(st.program_address) + ": " + st.shader->error);
             // textures with integer formats are sampled with integer types: compiled again with their handles
             // (a texture that cannot be read is left to the renderer, which names the reason)
-            TextureTypes(c.gpu, iface, *st.shader, regs_.data(), st.cbufs.data(), c.as, -1, st.textures);
             const auto read = st.shader->generic_inputs;
             if (j > 1) for (u32 k = 0; k < read.size(); ++k) iface.missing_inputs[k] = read[k] & ~written[k];
+            const bool remember = memos_.Read(*st.shader, regs_.data(), st.cbufs.data(), c.as, -1, iface.missing_inputs);
+            if (const auto known = memos_.Find()) {
+                st.shader = known->last;
+                st.textures.memo = known;
+                written = st.shader->generic_outputs;
+                continue;
+            }
+            const auto plain = st.shader;
+            TextureTypes(c.gpu, iface, *st.shader, regs_.data(), st.cbufs.data(), c.as, -1, st.textures);
             if (iface.missing_inputs != decltype(iface.missing_inputs){} || !iface.texture_kind.empty() || !iface.texture_buffer.empty() || !iface.texture_rect.empty() || !iface.texture_absent.empty() || !iface.texture_compare.empty() || !iface.image_shape.empty()) {
                 if (!(st.shader = program(st.stage, *code, iface, code_hash))) return Exec::Done;
                 if (!st.shader->Ok()) return c.Gap("draw: " + std::string(kSlot[j]) + " program at " + Hex(st.program_address) + ": " + st.shader->error);
             }
+            if (remember) st.textures.memo = memos_.Keep(plain, st.shader);
             written = st.shader->generic_outputs;
-            summary += std::string(summary.empty() ? "" : ", ") + kSlot[j] + " " + Hex(st.program_address);
         }
         if (!d.stages[1].enabled) return c.Gap("draw without a vertex program");
-        if (!c.gpu.renderer) return c.Gap("draw: shaders compiled (" + summary + "), but no renderer is attached yet (GPU step E)");
+        if (!c.gpu.renderer) return c.Gap("draw: shaders compiled, but no renderer is attached yet (GPU step E)");
         std::string e = c.gpu.renderer->Draw(d, c.as);
         if (d.indirect && e == Renderer::kNotIndirect) { counts_refused_ = true; c.gpu.renderer->notices.clear(); return Exec::Done; }
         if (e = Told(c.gpu, std::move(e)); !e.empty()) return c.Gap("draw: " + e);
@@ -1086,6 +1165,7 @@ private:
     u64 left_at_ = 0; // where the values of registers that still have one of these marks are: the first vertex, then the first instance
     u32 left_[2] = {};
     bool counts_refused_ = false, ids_from_base_ = false;
+    StageMemos memos_;
     // An address as a word of one of a stage's constant buffers; ~0: it is in none of them.
     static u32 WordOf(const DrawStage& st, u64 address) {
         if (address) for (u32 k = 0; k < st.cbufs.size(); ++k) if (const ConstantBufferBinding& b = st.cbufs[k]; b.valid && address >= b.address && address - b.address < std::min(b.size, 0x10000u)) return k << 16 | static_cast<u32>(address - b.address);
@@ -1835,11 +1915,18 @@ private:
         };
         if (!call.shader->Ok()) return refused();
         // integer textures are sampled with integer types: compiled again with their handles (as for draws)
-        TextureTypes(c.gpu, iface, *call.shader, regs_.data(), call.cbufs.data(), c.as, call.sampler_via_header, call.textures);
-        if (!iface.texture_kind.empty() || !iface.texture_buffer.empty() || !iface.texture_rect.empty() || !iface.texture_absent.empty() || !iface.texture_compare.empty() || !iface.image_shape.empty()) {
+        const bool remember = memos_.Read(*call.shader, regs_.data(), call.cbufs.data(), c.as, call.sampler_via_header, {});
+        const auto plain = call.shader;
+        if (const auto known = memos_.Find()) {
+            call.shader = known->last;
+            call.textures.memo = known;
+        } else TextureTypes(c.gpu, iface, *call.shader, regs_.data(), call.cbufs.data(), c.as, call.sampler_via_header, call.textures);
+        if (call.textures.memo) {
+        } else if (!iface.texture_kind.empty() || !iface.texture_buffer.empty() || !iface.texture_rect.empty() || !iface.texture_absent.empty() || !iface.texture_compare.empty() || !iface.image_shape.empty()) {
             call.shader = c.gpu.shader_cache->Get(shader::SpirvStage::Compute, code->code, iface, code->hash);
             if (!call.shader->Ok()) return refused();
         }
+        if (remember && !call.textures.memo) call.textures.memo = memos_.Keep(plain, call.shader);
         std::string e = c.gpu.renderer->Dispatch(call, c.as);
         if (call.indirect && e == Renderer::kNotIndirect) { grid_refused_ = true; c.gpu.renderer->notices.clear(); return Exec::Done; }
         if (e = Told(c.gpu, std::move(e)); !e.empty()) return c.Gap("compute launch: " + e);
@@ -1858,7 +1945,8 @@ private:
         // Its grid (bytes 48 to 53: 32, 16 and 16 bits) can come from a program of the graphics card, one word for each: then the rest is read,
         // and the card reads the grid where the program put it.
         u32 packed = 0;
-        const u64 counts = c.gpu.renderer->OnTheCard(c.as, qmd_addr + 48, 6) ? c.gpu.GridFromCard(qmd_addr + 48, packed) : 0;
+        u64 third = 0;
+        const u64 counts = c.gpu.renderer->OnTheCard(c.as, qmd_addr + 48, 6) ? c.gpu.GridFromCard(qmd_addr + 48, packed, third) : 0;
         const AddressSpace::Reading what(c.as, "the description of a launch");
         if (counts) std::memset(q, 0, sizeof q);
         if (counts ? !c.as.Read(qmd_addr, q, 48) || !c.as.Read(qmd_addr + 64, q + 16, sizeof q - 64) : !c.as.Read(qmd_addr, q, sizeof q)) return c.Gap("GPU channel error: QMD at unmapped GPU address " + Hex(qmd_addr));
@@ -1889,7 +1977,8 @@ private:
         const shader::StageInterface its = counts ? iface : shader::StageInterface{};
         if (counts) {
             call.grid[0] = call.grid[1] = call.grid[2] = 1;
-            if (u16 depth = 0; packed == 6) {
+            call.indirect_third = third;
+            if (u16 depth = 0; packed == 6 && !third) {
                 if (!c.as.Read(qmd_addr + 54, &depth, 2)) return c.Gap("GPU channel error: QMD at unmapped GPU address " + Hex(qmd_addr));
                 call.grid[2] = depth;
             }
@@ -1927,6 +2016,7 @@ private:
     InlineToMemory i2m_;
     std::map<u64, std::string> sizes_; // of refused programs
     bool grid_refused_ = false;
+    StageMemos memos_;
 };
 
 // ---------------- FERMI_TWOD_A (0x902D) ----------------
@@ -2213,6 +2303,23 @@ private:
             if (multi && !Bits(v, 8, 8) && !BlockSurface(dst, R(0x70C), R(0x710), R(0x714), R(0x718), R(0x71C), ampere_ ? dst_origin_ : Origin(R(0x720)), dst_unit, c)) return c.left_out ? Exec::Done : Exec::Stop;
             if (u64{count} * std::max(src_unit, dst_unit) * lines > (1ull << 30)) return c.Gap("a copy of more than 1 GiB");
             const AddressSpace::Reading what(c.as, "the source of a copy");
+            // Elements of constants alone: a buffer that is cleared. On the card, when it still has something in hand there. (What the copy
+            // would come from does not matter, and often is nowhere.)
+            bool constant = remap;
+            u8 element[16] = {};
+            for (u32 i = 0; constant && i < ndst; ++i) {
+                const u32 sel = Bits(rc, 4 * i + 2, 4 * i);
+                constant = sel == 4 || sel == 5;
+                const u32 k = R(sel == 4 ? 0x700 : 0x704);
+                if (constant) std::memcpy(element + i * comp, &k, comp);
+            }
+            if (constant && c.gpu.renderer && dst.pitch && count && (lines == 1 || dst.pitch_bytes == count * dst_unit)) {
+                u32 word = 0;
+                for (u32 k = 0; k < 4; ++k) word |= u32{element[k % dst_unit]} << 8 * k;
+                bool same = dst_unit == 1 || dst_unit == 2 || dst_unit % 4 == 0; // (each word of it is the same)
+                for (u32 k = 0; same && k < dst_unit; ++k) same = element[k] == static_cast<u8>(word >> 8 * (k % 4));
+                if (same && c.gpu.renderer->FillBytes(dst.Address(0, 0), u64{count} * dst_unit * lines, word, c.as)) return Signal(v, c);
+            }
             // One line between memory of a block-linear kind (nvmap's or the mapping's) and pitch memory: the GPU shows
             // each 512-byte GOB of the former row by row, 16-byte pieces of the addresses change places (a game that
             // copies a texture into a buffer this way expects it; found in Lichii's MaxwellDMA::Launch).
@@ -2249,13 +2356,13 @@ private:
             if (c.gpu.renderer && count && (c.gpu.renderer->OnTheCard(c.as, src.Address(0, 0), std::min<u64>(u64{count} * src_unit, 4096)) || c.gpu.renderer->OnTheCard(c.as, dst.Address(0, 0), std::min<u64>(u64{count} * dst_unit, 4096))))
                 c.gpu.TellOnce(std::string("a copy of what a program of the graphics card makes is made by the processor, which waits for it: ") + (multi ? "lines" : "one line") + (src.pitch ? ", from rows" : ", from blocks") + (dst.pitch ? " to rows" : " to blocks") +
                                (remap ? plain ? ", elements as they are" : ", elements changed" : "") + (c.as.Resolve(src.Address(0, 0), count) ? "" : ", from several pieces of memory") + (c.as.Resolve(dst.Address(0, 0), count) ? "" : ", to several pieces of memory") +
-                               ((count * src_unit | src.Address(0, 0) | dst.Address(0, 0)) & 3 ? ", not in whole words" : ""));
+                               ((count * src_unit | src.Address(0, 0) | dst.Address(0, 0)) & 3 ? ", not in whole words" : "") + (multi && plain ? std::string("; ") + c.gpu.renderer->why_moved : std::string()));
             // block-linear sides are read and written as a whole, the lines between them one after the other
             const u64 in_row = u64{count} * src_unit, out_row = u64{count} * dst_unit;
             std::vector<u8> all_in, all_out, line_in, line_out;
             if (!src.pitch) {
                 all_in.resize(in_row * lines);
-                if (!ReadRect(c.as, src.base, src.bl, {src.x0, src.y0, src.z, static_cast<u32>(in_row), lines}, all_in.data()))
+                if (!constant && !ReadRect(c.as, src.base, src.bl, {src.x0, src.y0, src.z, static_cast<u32>(in_row), lines}, all_in.data()))
                     return c.Gap("GPU channel error: copy from unmapped GPU memory (surface " + Hex(src.base) + ")");
             }
             if (!dst.pitch) all_out.resize(out_row * lines);
@@ -2264,7 +2371,7 @@ private:
             for (u32 y = 0; y < lines; ++y) {
                 u8* in = !src.pitch ? all_in.data() + y * in_row : !remap && !dst.pitch ? all_out.data() + y * out_row : line_in.data();
                 u8* out = !dst.pitch ? all_out.data() + y * out_row : remap ? line_out.data() : in;
-                if (src.pitch && !c.as.Read(src.Address(0, y), in, in_row))
+                if (src.pitch && !constant && !c.as.Read(src.Address(0, y), in, in_row))
                     return c.Gap("GPU channel error: copy from unmapped GPU address " + Hex(src.Address(0, y)));
                 if (remap) {
                     // destination component i takes source component (0-3), CONST_A (4), CONST_B (5) or

@@ -16,6 +16,7 @@
 #pragma once
 
 #include <array>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -146,8 +147,12 @@ struct TextureTraits {
     }
 };
 // Those of a program's textures, as they were read for its compilation.
+struct PlannedTextures { virtual ~PlannedTextures() = default; };
+struct TextureMemo { std::shared_ptr<PlannedTextures> planned; }; // (null until the renderer has seen them)
 struct ReadDescriptors {
     std::vector<std::pair<u32, TextureDescriptors>> of; // by handle
+    // The same textures as for an earlier draw with the same program: what the renderer made of them then (TextureSet::Add).
+    std::shared_ptr<struct TextureMemo> memo;
     const TextureDescriptors* Find(u32 handle, size_t likely) const {
         if (likely < of.size() && of[likely].first == handle) return &of[likely].second;
         for (const auto& [h, d] : of) if (h == handle) return &d;

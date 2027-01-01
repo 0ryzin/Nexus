@@ -294,6 +294,7 @@ public:
     std::string Sizes(const AddressSpace& as, u32 format) const; // Renderer::PictureSizes
     // The picture at `address` gets new texels, all of them, from the processor: what is only in its image is not needed any more.
     void Overwritten(const AddressSpace& as, u64 address, u64 row_bytes, u32 rows);
+    CachedSurface* Under(const AddressSpace& as, u64 address, u64 row_bytes, u32 rows) const; // which one that is (none: null)
     u64 overwritten = 0;
     bool any_dirty() const { return !dirty_.empty(); }
     bool Untouched(const AddressSpace::Place& p, u64 gpu_addr, const u8* host, u64 size) const; // nothing newer than guest memory is on the card, or on its way
@@ -367,6 +368,8 @@ private:
     std::map<std::vector<u64>, std::unique_ptr<CachedSurface>> surfaces_;
     std::map<std::vector<u64>, VkFramebuffer> framebuffers_; // (pass, views..., w, h, layers)
     std::vector<CachedSurface*> dirty_;
+    struct Span { u64 lo, hi, as_id; CachedSurface* s; };
+    std::vector<Span> dirty_spans_; // the same, by address, to be looked through
     u64 became_dirty_ = 0; // how often one did
     u64 left_ = 0;         // how often one was cleaned or went
 public:

@@ -84,35 +84,44 @@ std::string TextureSet::Plan(const u32 tic[8], const u32 tsc[8], const shader::i
 }
 
 // What a texture's descriptors come to, when it is read so.
-std::string TextureSet::Find(Tex& t, const TextureDescriptors& d, const shader::ir::TexBinding& as_read, shader::AttrType kind, bool rect) {
+std::string TextureSet::Find(std::shared_ptr<const KnownTexture>& known, const TextureDescriptors& d, const shader::ir::TexBinding& as_read, shader::AttrType kind, bool rect) {
     TextureCache::KnownKey key{};
     if (cache_) { // the same descriptors, read in the same way, were planned before
         std::copy(d.tic, d.tic + 8, key.begin());
         std::copy(d.tsc, d.tsc + 8, key.begin() + 8);
         key[16] = static_cast<u32>(as_read.dim) | u32{as_read.array} << 4 | u32{as_read.shadow} << 5 | u32{as_read.ms} << 6 | u32{rect} << 7 | static_cast<u32>(kind) << 8;
         key[17] = static_cast<u32>(as_id_);
-        t.known = cache_->Known(key);
+        known = cache_->Known(key);
     }
-    if (!t.known) {
+    if (!known) {
         auto made = std::make_shared<KnownTexture>();
         if (std::string e = Plan(d.tic, d.tsc, as_read, kind, rect, *made); !e.empty())
             return e;
-        t.known = made;
+        known = made;
         if (cache_) cache_->Know(key, std::move(made));
     }
     return {};
 }
 std::string TextureSet::AddPooled(const TextureDescriptors& d, const shader::ir::TexBinding& use, u32 number) {
-    Tex t;
-    t.binding = number;
+    std::shared_ptr<const KnownTexture> t;
     if (std::string e = Find(t, d, use, shader::AttrType::Float, false); !e.empty()) return e;
-    texs_.push_back(std::move(t));
+    Put(number, VK_SHADER_STAGE_VERTEX_BIT, *t);
+    keep_.push_back(std::move(t));
     return {};
 }
 
 std::string TextureSet::Add(const shader::CompiledShader& sh, VkShaderStageFlagBits stage, const u32* regs, const ConstantBufferBinding* cbufs,
                             AddressSpace& as, int sampler_via_header, const ReadDescriptors* read) {
-    texs_.reserve(texs_.size() + sh.textures.size());
+    if (read && read->memo && read->memo->planned) { // as for an earlier draw
+        if (const auto* const p = static_cast<const Planned*>(read->memo->planned.get()); p->cache == cache_ && p->as_id == as_id_ && p->shader == &sh) {
+            items_.insert(items_.end(), p->items.begin(), p->items.end());
+            notices.insert(notices.end(), p->notices.begin(), p->notices.end());
+            planned_.push_back(read->memo->planned);
+            return {};
+        }
+    }
+    const size_t first = items_.size(), first_kept = keep_.size(), first_notice = notices.size();
+    items_.reserve(first + sh.textures.size());
     for (u32 r = 0; r < sh.textures.size(); ++r) {
         if (r >= kStageTextures) return "more than " + std::to_string(kStageTextures) + " textures in one stage";
         const auto& [handle, use] = sh.textures[r];
@@ -129,13 +138,22 @@ std::string TextureSet::Add(const shader::CompiledShader& sh, VkShaderStageFlagB
         const bool rect = sh.iface.texture_rect.count(handle) != 0;
         shader::ir::TexBinding as_read = use;
         if (sh.iface.texture_compare.count(handle)) as_read.shadow = false; // (the program compares)
-        Tex t;
-        t.binding = sh.iface.texture_binding_base + r;
-        t.stage = stage;
+        std::shared_ptr<const KnownTexture> t;
         if (std::string e = Find(t, *desc, as_read, kind, rect); !e.empty())
             return e.starts_with("texture ") || e.starts_with("sampler ") ? e.substr(0, 8) + std::to_string(e[0] == 't' ? desc->tic_index : desc->tsc_index) + " (handle " + std::to_string(handle) + "): " + e.substr(8) : e;
-        notices.insert(notices.end(), t.known->notices.begin(), t.known->notices.end());
-        texs_.push_back(std::move(t));
+        notices.insert(notices.end(), t->notices.begin(), t->notices.end());
+        Put(sh.iface.texture_binding_base + r, stage, *t);
+        keep_.push_back(std::move(t));
+    }
+    if (read && read->memo && cache_) {
+        auto p = std::make_shared<Planned>();
+        p->cache = cache_;
+        p->as_id = as_id_;
+        p->shader = &sh;
+        p->items.assign(items_.begin() + static_cast<std::ptrdiff_t>(first), items_.end());
+        p->known.assign(keep_.begin() + static_cast<std::ptrdiff_t>(first_kept), keep_.end());
+        p->notices.assign(notices.begin() + static_cast<std::ptrdiff_t>(first_notice), notices.end());
+        read->memo->planned = std::move(p);
     }
     return {};
 }
@@ -381,13 +399,81 @@ bool TextureSet::SameSources(const AddressSpace::Place& at, const std::vector<Te
     }) && found == targets;
 }
 
+// The image of a texture that is as it was at the last draw: nothing was drawn or written over it, or the same targets are there, with nothing
+// new in them.
+bool TextureSet::Quick(Item& t, AddressSpace& as, u64 tick) {
+    const KnownTexture& k = *t.known;
+    if (!k.entry || !cache_ || !surfaces_ || k.era != cache_->era() || !k.sampler || k.sampler_era != cache_->sampler_era || k.at_generation != as.generation() || !k.memory) return false;
+    TextureCache::Entry& e = *k.entry;
+    if (!e.initialised) return false;
+    if (news_.memory != k.memory) news_ = surfaces_->Now(as, k.memory);
+    const TexturePlan& p = k.plan;
+    const bool nothing_new = news_ == k.seen;
+    if (e.sources.empty()) {
+        if (!nothing_new && !(k.at ? surfaces_->EachDirtyOver(k.at, [](const CachedSurface*) { return false; }) && surfaces_->Unchanged(as, p.header.address, p.layout.total_bytes, k.at, e.stamp, p.layout.level[0].block_linear)
+                                   : surfaces_->Quiet(as, p.header.address, p.layout.total_bytes, k.pieces, e.stamp, p.layout.level[0].block_linear))) return false;
+        ++cache_->watched;
+    } else {
+        if (!k.at || k.matched_at != as.generation() || e.sources.size() != size_t{p.layout.layers} * p.layout.levels || !(nothing_new || SameSources(k.at, e.sources))) return false;
+        for (const TextureSource& s : e.sources) if (s.writes != s.surface->writes) return false; // (drawn to since: copied again)
+        ++cache_->same_targets;
+    }
+    k.seen = news_;
+    e.last_use = tick;
+    ++cache_->hits;
+    t.view = k.view;
+    t.sampler = k.sampler;
+    return true;
+}
+
+// The guest's bytes are the texels: read where they are, or copied for this operation.
+std::string TextureSet::BindBuffer(Item& t, AddressSpace& as) {
+    const TexturePlan& p = t.known->plan;
+    const u64 n = p.texels * p.storage.bytes;
+    if (n > (u64{256} << 20)) return "a texture buffer of more than 256 MiB";
+    std::string why;
+    const VkDeviceSize align = dev_.caps().limits.texel_buffer_align;
+    const auto bind = [&](VkBuffer b, VkDeviceSize at) { return (t.buffer_view = dev_.TexelView(b, p.format, at, n, why)) ? std::string() : why; };
+    if (const CachedSurface* m = surfaces_ ? surfaces_->NewestMirror(as, p.header.address, n) : nullptr; m) { // programs wrote it, into the graphics card's memory
+        const VkDeviceSize at = m->mirror.offset + (p.header.address - m->address);
+        if (at % align == 0 && at % p.storage.bytes == 0) return bind(m->mirror.buffer, at);
+    }
+    // in place where the device can: a scene's own data is megabytes, bound for every draw, and often written by programs
+    if (n >= kInPlaceBuffer && surfaces_ && surfaces_->tiler) {
+        const AddressSpace::Place in = as.Resolve(p.header.address, n);
+        VkBuffer there = VK_NULL_HANDLE;
+        VkDeviceSize offset = 0;
+        if (in && surfaces_->tiler->Buffer(as, p.header.address, n, there, offset) && offset % align == 0 && offset % p.storage.bytes == 0) {
+            if (std::string e = surfaces_->FlushPlace(in, &as); !e.empty()) return e;
+            read_.push_back(in);
+            return bind(there, offset);
+        }
+    }
+    Device::Buffer data;
+    if (!dev_.Transient(n, 768, data, why)) return why; // (minTexelBufferOffsetAlignment is at most 256; a multiple of 12-byte texels too)
+    if (!as.ReadZeros(p.header.address, data.map, n)) notices.push_back(kUnmapped);
+    const std::string e = bind(data.buffer, data.offset);
+    if (!data.transient) data_.push_back(data);
+    return e;
+}
+
 std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSampler>& samplers) {
     std::optional<SurfaceCache::Because> why_now;
     if (surfaces_) why_now.emplace(*surfaces_, "a texture that is not as it was drawn");
-    if (texs_.empty()) return {};
+    if (items_.empty()) return {};
     const Functions& f = dev_.fn();
     const VkDevice device = dev_.device();
     const u64 tick = cache_ ? cache_->Tick() : 0;
+    news_ = {};
+    for (size_t k = 0; k < items_.size(); ++k) {
+        Item& t = items_[k];
+        if (t.buffer) { if (std::string e = BindBuffer(t, as); !e.empty()) return e; continue; }
+        if (!whole && Quick(t, as, tick)) continue;
+        Tex& x = texs_.emplace_back();
+        x.item = k;
+        x.known = t.known;
+    }
+    if (texs_.empty()) return {};
     // 1: read each texture, and find or make its image
     for (Tex& t : texs_) {
         const TexturePlan& p = t.plan();
@@ -444,50 +530,6 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
                 ++cache_->same_targets;
                 continue;
             }
-        }
-        if (p.buffer) { // the guest's bytes are the texels: copied into a buffer for this operation
-            const u64 n = p.texels * p.storage.bytes;
-            if (n > (u64{256} << 20)) return "a texture buffer of more than 256 MiB";
-            std::string why;
-            // in place where the device can: a scene's own data is megabytes, bound for every draw, and often written by programs
-            const AddressSpace::Place in = surfaces_ && surfaces_->tiler ? as.Resolve(p.header.address, n) : AddressSpace::Place{};
-            VkBuffer there = VK_NULL_HANDLE;
-            VkDeviceSize offset = 0;
-            if (const CachedSurface* m = surfaces_ ? surfaces_->NewestMirror(as, p.header.address, n) : nullptr; m) { // programs wrote it, into the graphics card's memory
-                const VkDeviceSize at = m->mirror.offset + (p.header.address - m->address);
-                if (at % dev_.caps().limits.texel_buffer_align == 0 && at % p.storage.bytes == 0) {
-                    VkBufferViewCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};
-                    bi.buffer = m->mirror.buffer;
-                    bi.format = p.format;
-                    bi.offset = at;
-                    bi.range = n;
-                    if (VkResult r = f.vkCreateBufferView(device, &bi, nullptr, &t.buffer_view); r) return std::string("vkCreateBufferView failed: ") + ResultName(r);
-                    t.upload = false;
-                    continue;
-                }
-            }
-            if (in && n >= kInPlaceBuffer && surfaces_->tiler->Buffer(as, p.header.address, n, there, offset) && offset % dev_.caps().limits.texel_buffer_align == 0 && offset % p.storage.bytes == 0) {
-                if (std::string e = surfaces_->FlushPlace(in, &as); !e.empty()) return e;
-                t.place = in;
-                VkBufferViewCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};
-                bi.buffer = there;
-                bi.format = p.format;
-                bi.offset = offset;
-                bi.range = n;
-                if (VkResult r = f.vkCreateBufferView(device, &bi, nullptr, &t.buffer_view); r) return std::string("vkCreateBufferView failed: ") + ResultName(r);
-                t.upload = false;
-                continue;
-            }
-            if (!dev_.Transient(n, 768, t.data, why)) return why; // (minTexelBufferOffsetAlignment is at most 256; a multiple of 12-byte texels too)
-            if (!as.ReadZeros(p.header.address, t.data.map, n)) notices.push_back(kUnmapped);
-            VkBufferViewCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};
-            bi.buffer = t.data.buffer;
-            bi.format = p.format;
-            bi.offset = t.data.offset;
-            bi.range = n;
-            if (VkResult r = f.vkCreateBufferView(device, &bi, nullptr, &t.buffer_view); r) return std::string("vkCreateBufferView failed: ") + ResultName(r);
-            t.upload = false;
-            continue;
         }
         if (why_now) why_now->Now("a texture that is not as it was drawn");
         const TextureLayout& l = p.layout;
@@ -713,7 +755,6 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
     if (std::string e = convert(); !e.empty()) return e;
     // 3: samplers
     for (Tex& t : texs_) {
-        if (t.plan().buffer) continue;
         if (t.known->sampler && cache_ && t.known->sampler_era == cache_->sampler_era) { t.sampler = t.known->sampler; continue; }
         auto sit = samplers.find(t.known->sampler_key);
         if (sit == samplers.end()) {
@@ -724,6 +765,7 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
         t.sampler = sit->second;
         if (cache_) { t.known->sampler = t.sampler; t.known->sampler_era = cache_->sampler_era; }
     }
+    for (const Tex& t : texs_) { items_[t.item].view = t.view; items_[t.item].sampler = t.sampler; }
     return {};
 }
 
@@ -874,7 +916,7 @@ std::string TextureSet::RecordUpload(VkCommandBuffer cmd, VkPipelineStageFlags d
 }
 
 void TextureSet::AddLayoutBindings(std::vector<VkDescriptorSetLayoutBinding>& out) const {
-    for (const Tex& t : texs_) out.push_back({t.binding, t.plan().buffer ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, static_cast<VkShaderStageFlags>(t.stage), nullptr});
+    for (const Item& t : items_) out.push_back({t.binding, t.buffer ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, static_cast<VkShaderStageFlags>(t.stage), nullptr});
 }
 
 std::string TextureTexels(AddressSpace& as, u64 address, const BlockLinear& bl, u32 texel_bytes, u32 depth) {
@@ -919,7 +961,7 @@ std::string TextureSet::Contents(AddressSpace& as) const {
         const bool there = as.Read(h.address, mem.data(), mem.size());
         size_t set = 0;
         for (const u8 x : mem) set += x != 0;
-        std::snprintf(b, sizeof b, "\n    texture at binding %u: 0x%llx %s %ux%ux%u, type %u, %u levels (shown %u to %u), swizzle %u%u%u%u, types %u%u%u%u%s; %s, %zu of %zu bytes not 0; image %s%s, %zu parts from targets", t.binding, static_cast<unsigned long long>(h.address), p.storage.name,
+        std::snprintf(b, sizeof b, "\n    texture at binding %u: 0x%llx %s %ux%ux%u, type %u, %u levels (shown %u to %u), swizzle %u%u%u%u, types %u%u%u%u%s; %s, %zu of %zu bytes not 0; image %s%s, %zu parts from targets", items_[t.item].binding, static_cast<unsigned long long>(h.address), p.storage.name,
                       h.width, h.height, h.depth, static_cast<u32>(h.type), h.max_mip_level + 1, h.view_min_mip, h.view_max_mip, h.source[0], h.source[1], h.source[2], h.source[3], h.r_type, h.g_type, h.b_type, h.a_type, h.srgb ? " srgb" : "",
                       there ? "in memory" : "not all in memory", set, mem.size(), t.cached ? "kept" : "made for this", t.upload ? ", filled now" : t.initialised ? ", filled before" : ", NOT filled", t.copies.size());
         s += b;
@@ -931,9 +973,9 @@ std::string TextureSet::Contents(AddressSpace& as) const {
 std::string TextureSet::Describe() const {
     std::string s;
     char b[96];
-    for (const Tex& t : texs_) {
-        const TextureHeader& h = t.plan().header;
-        std::snprintf(b, sizeof b, "%s0x%llx %s %ux%u%s", s.empty() ? "; textures " : ", ", static_cast<unsigned long long>(h.address), t.plan().storage.name, h.width, h.height, t.plan().buffer ? " (buffer)" : "");
+    for (const Item& t : items_) {
+        const TextureHeader& h = t.known->plan.header;
+        std::snprintf(b, sizeof b, "%s0x%llx %s %ux%u%s", s.empty() ? "; textures " : ", ", static_cast<unsigned long long>(h.address), t.known->plan.storage.name, h.width, h.height, t.buffer ? " (buffer)" : "");
         s += b;
         if (s.size() > 1200) return s + " ..";
     }
@@ -941,7 +983,7 @@ std::string TextureSet::Describe() const {
 }
 
 void TextureSet::Recorded() {
-    for (const Tex& t : texs_) if (t.plan().buffer && t.place && surfaces_->used_in_place) surfaces_->used_in_place(t.place, false);
+    if (surfaces_ && surfaces_->used_in_place) for (const AddressSpace::Place& p : read_) surfaces_->used_in_place(p, false);
 }
 
 bool TextureSet::uploads() const {
@@ -951,21 +993,25 @@ bool TextureSet::uploads() const {
 
 u32 TextureSet::buffers() const {
     u32 n = 0;
-    for (const Tex& t : texs_) n += t.plan().buffer;
+    for (const Item& t : items_) n += t.buffer;
     return n;
 }
 
 void TextureSet::AddWrites(VkDescriptorSet set, std::vector<VkDescriptorImageInfo>& infos, std::vector<VkWriteDescriptorSet>& writes) const {
-    infos.reserve(infos.size() + texs_.size()); // the writes point into it: no reallocation after this
-    for (const Tex& t : texs_) {
-        infos.push_back({t.sampler, t.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
-        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    infos.reserve(infos.size() + items_.size()); // the writes point into it: no reallocation after this
+    writes.reserve(writes.size() + items_.size() + 8);
+    for (const Item& t : items_) {
+        VkWriteDescriptorSet& w = writes.emplace_back(VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET});
         w.dstSet = set;
         w.dstBinding = t.binding;
         w.descriptorCount = 1;
-        w.descriptorType = t.plan().buffer ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        if (t.plan().buffer) w.pTexelBufferView = &t.buffer_view; else w.pImageInfo = &infos.back();
-        writes.push_back(w);
+        if (t.buffer) {
+            w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+            w.pTexelBufferView = &t.buffer_view;
+        } else {
+            w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            w.pImageInfo = &infos.emplace_back(VkDescriptorImageInfo{t.sampler, t.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
+        }
     }
 }
 
@@ -973,12 +1019,6 @@ void TextureSet::Destroy() {
     const Functions& f = dev_.fn();
     const VkDevice device = dev_.device();
     for (Tex& t : texs_) {
-        if (t.plan().buffer) { // after the batch that reads it
-            if (t.buffer_view) dev_.Defer([&f, device, view = t.buffer_view] { f.vkDestroyBufferView(device, view, nullptr); });
-            t.buffer_view = VK_NULL_HANDLE;
-            dev_.DestroyBuffer(t.data);
-            continue;
-        }
         if (t.cached) {
             if ((t.upload || !t.copies.empty()) && !recorded_ && cache_) // never made: the cache must not believe it holds this
                 if (TextureCache::Entry* e = cache_->Find(t.key)) {
@@ -998,6 +1038,9 @@ void TextureSet::Destroy() {
         t.view = VK_NULL_HANDLE; t.image = VK_NULL_HANDLE; t.memory = {};
     }
     texs_.clear();
+    items_.clear();
+    for (Device::Buffer& b : data_) dev_.DestroyBuffer(b);
+    data_.clear();
     dev_.DestroyBuffer(staging_);
 }
 

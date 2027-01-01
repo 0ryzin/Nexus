@@ -62,6 +62,8 @@ public:
     bool Blit(const BlitCall& blit, AddressSpace& as, std::string& why) override;
     bool CopyPieces(u64 from, u64 to, u64 size, AddressSpace& as);
     bool CopyBytes(u64 from, u64 to, u64 size, AddressSpace& as) override;
+    bool FillBytes(u64 to, u64 size, u32 word, AddressSpace& as) override;
+    u64 fills() const { return fills_; }
     u64 byte_copies() const { return byte_copies_; }
     const TexturePool* texture_pool() const { return pool_.get(); }
     u64 recoded() const { return recoder_.recoded; } // levels of textures made into BC
@@ -158,6 +160,8 @@ private:
     u64 rect_copies_ = 0;
     bool CopyDrawnRect(const RectCopy& r, AddressSpace& as, std::string& why); // from or into the image of a target
     bool MoveRect(const RectCopy& r, AddressSpace& as, std::string& why);      // between memory that the graphics card writes or uses
+    bool MoveInPieces(const RectCopy& r, u64 from_lo, u64 from_hi, u64 to_lo, u64 to_hi, AddressSpace& as, std::string& why);
+    u64 fills_ = 0;
     void CopiedTo(AddressSpace& as, u64 to, u64 size, const AddressSpace::Place& out);
     static u64 Mapped(const AddressSpace& as, u64 address, u64 limit);
     bool ReadDirectly(AddressSpace& as, u64 address, u64 size, VkBuffer& buffer, VkDeviceSize& offset); // by the device, wherever the newest bytes are
