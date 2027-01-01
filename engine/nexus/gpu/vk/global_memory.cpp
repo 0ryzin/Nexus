@@ -458,7 +458,7 @@ std::string GuestMemoryView::BuildTable(AddressSpace& as) {
             copies.push_back({staging.offset + at, p.at, p.size});
             at += p.size;
         }
-        if (!dev_.Record([&](VkCommandBuffer cmd) {
+        if (!dev_.As("the table of memory").Record([&](VkCommandBuffer cmd) {
                 const Functions& f = dev_.fn(); // (programs that run still read the table as it was)
                 f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 0, nullptr);
                 f.vkCmdCopyBuffer(cmd, staging.buffer, table_.buffer, static_cast<u32>(copies.size()), copies.data());

@@ -704,7 +704,7 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
         for (Tex* t : group) t->upload = true;
         const VkDeviceSize scratch = std::exchange(scratch_bytes_, 0);
         std::string bad;
-        const bool ok = dev_.Record([&](VkCommandBuffer cmd) { bad = RecordUpload(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT); }, why);
+        const bool ok = dev_.As("textures filled").Record([&](VkCommandBuffer cmd) { bad = RecordUpload(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT); }, why);
         recorded_ = false;
         scratch_bytes_ = scratch;
         for (Aside& a : aside) { a.t->upload = a.upload; a.t->copies = std::move(a.copies); }
@@ -797,6 +797,7 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
 std::string TextureSet::RecordUpload(VkCommandBuffer cmd, VkPipelineStageFlags dst_stages) {
     const Functions& f = dev_.fn();
     recorded_ = true;
+    if (uploads()) dev_.From(cmd, scratch_bytes_ ? "textures made of memory and targets" : "textures filled");
     VkBuffer scratch = VK_NULL_HANDLE;
     if (scratch_bytes_) {
         std::string why;
@@ -818,12 +819,15 @@ std::string TextureSet::RecordUpload(VkCommandBuffer cmd, VkPipelineStageFlags d
         surfaces_->tiler->Record(cmd, parts, false);
     }
     // ASTC that becomes BC7: all of it in one go, before the copies
+    bool told = false;
     std::vector<Recoder::Part> recode;
     VkDeviceSize recoded = 0;
     VkBuffer recoded_in = VK_NULL_HANDLE;
     for (Tex& t : texs_) {
         const TexturePlan& p = t.plan();
         if (!t.upload || !p.packed) continue;
+        if (!told) dev_.From(cmd, "ASTC textures made BC7");
+        told = true;
         t.packed_at = recoded;
         u64 from = staging_.address + t.staging_offset; // (an address of its own bytes)
         for (u32 k = 0; k < p.layout.layers; ++k)

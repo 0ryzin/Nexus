@@ -129,7 +129,7 @@ std::string TexturePool::Prepare(AddressSpace& as, const u32* regs, int sampler_
         else copies.push_back({staging.offset + n, u64{k} * 8, 8});
     }
     changed_.clear();
-    if (!dev_.Record([&](VkCommandBuffer cmd) {
+    if (!dev_.As("the pool of textures").Record([&](VkCommandBuffer cmd) {
             VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
             mb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
             dev_.fn().vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
@@ -164,7 +164,7 @@ std::string TexturePool::Renew(AddressSpace& as, const u32* regs, int sampler_vi
     if (std::string e = all.Create(as, samplers); !e.empty()) return e;
     if (all.uploads()) {
         std::string why, bad;
-        if (!dev_.Record([&](VkCommandBuffer cmd) { bad = all.RecordUpload(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT); }, why)) return why;
+        if (!dev_.As("textures filled").Record([&](VkCommandBuffer cmd) { bad = all.RecordUpload(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT); }, why)) return why;
         if (!bad.empty()) return bad;
     }
     std::vector<VkDescriptorImageInfo> infos;

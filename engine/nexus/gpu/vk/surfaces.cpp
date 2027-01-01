@@ -866,7 +866,7 @@ std::string SurfaceCache::WriteInPlace(AddressSpace& as, std::vector<CachedSurfa
     VkBuffer scratch;
     if (bytes && !tiler->Scratch(bytes, scratch, why)) { list.insert(list.end(), mine.begin(), mine.end()); return {}; } // (through the host)
     const Functions& f = dev_.fn();
-    if (!dev_.Record([&](VkCommandBuffer cmd) {
+    if (!dev_.As("targets and images written to memory by the card").Record([&](VkCommandBuffer cmd) {
             if (!copies.empty()) {
                 GlobalBarrier(f, cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
                 for (const auto& [from, to, c] : copies) f.vkCmdCopyBuffer(cmd, from, to, 1, &c);
@@ -1160,7 +1160,7 @@ std::string SurfaceCache::Mirror(AddressSpace& as, u64 address, u64 size, Cached
         pieces.push_back({staging.buffer, staging.offset, s.bytes, 0});
     }
     const Functions& f = dev_.fn();
-    if (!dev_.Record([&](VkCommandBuffer cmd) {
+    if (!dev_.As("memory brought into the card's own for programs").Record([&](VkCommandBuffer cmd) {
             GlobalBarrier(f, cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
             VkDeviceSize all = 0;
             for (const GuestMemoryView::Piece& p : pieces) all += p.size;
@@ -1335,6 +1335,7 @@ std::string SurfaceSet::RecordUpload(VkCommandBuffer cmd) {
     const Functions& f = dev_.fn();
     std::vector<CachedSurface*> all = color_surfaces_;
     if (depth_surface_) all.push_back(depth_surface_);
+    if (uploaded_bytes) dev_.From(cmd, "targets brought from memory");
     VkBuffer scratch = VK_NULL_HANDLE;
     if (scratch_bytes_) {
         std::string why;

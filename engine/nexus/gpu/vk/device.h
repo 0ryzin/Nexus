@@ -123,8 +123,14 @@ public:
     std::string Fault(VkResult r);
     std::function<void(u64 key, const std::string& what)> on_suspect; // the shader that was at work when the device was lost
     void Mark(VkCommandBuffer cmd, const DeviceMark& m);
-    // How long the device worked for each program (0: copies, clears and all else), the most first: where its time goes.
+    // How long the device worked for each program, and for each kind of other work, the most first: where its time goes.
     std::string BusyMostFor() const;
+    // The kind of what is recorded next (a string that stays), for BusyMostFor: of the next Record, or from here on in a command buffer.
+    Device& As(const char* what) { next_ = what; return *this; }
+    void From(VkCommandBuffer cmd, const char* what) { Time(cmd, Timed{2, reinterpret_cast<u64>(what)}); }
+    // What a program is, for the same list: told once.
+    bool Told(u64 program) const { return about_.count(program) != 0; }
+    void Tell(u64 program, std::string what) { if (about_.size() < 65536) { std::lock_guard<std::mutex> g(times_lock_); about_.try_emplace(program, std::move(what)); } }
     PFN_vkCmdSetDiscardRectangleEXT set_discard_rectangles() const { return discard_rectangles_; } // (max_discard_rectangles > 0)
     VkDevice device() const { return device_; }
     VkInstance instance() const { return instance_; }
@@ -208,9 +214,11 @@ public:
             open_ = true;
         } else {
             EndPass();
-            Time(cmd_, false, 0);
+            if (!next_) From(cmd_, kOther);
             Serialise();
         }
+        if (next_) From(cmd_, next_);
+        next_ = nullptr;
         record(cmd_);
         if (++recorded_ >= kMaxBatch) return Flush(why);
         return true;
@@ -288,12 +296,16 @@ private:
     mutable std::mutex more_formats_lock_;
     mutable std::map<VkFormat, VkFormatProperties> more_formats_;
     Device() = default;
+    using Timed = std::pair<u8, u64>; // 0: draws with a program, 1: launches of one, 2: other work, by its name
+    static constexpr const char* kOther = "other work", *kPasses = "render passes begun and ended, and what comes before their first draw", *kFull = "what came after the last clock reading of a batch";
+    const char* next_ = nullptr;
+    std::unordered_map<u64, std::string> about_;
     // A batch on its way through the device.
     struct Slot {
         VkCommandBuffer cmd = VK_NULL_HANDLE;
         VkFence fence = VK_NULL_HANDLE;
         u64 number = 0;                          // (0: free)
-        std::vector<std::pair<bool, u64>> timed; // what each clock reading of the batch began: a launch, of a program
+        std::vector<Timed> timed;                // what each clock reading of the batch began
         std::vector<Buffer> chunks;
         std::vector<VkDescriptorPool> pools;
         std::vector<std::function<void()>> deferred;
@@ -314,10 +326,10 @@ private:
     bool BeginOneTime(std::string& why);
     void Serialise();
     static constexpr u32 kTimed = 254;            // clock readings of a batch, besides its start and end
-    void Time(VkCommandBuffer cmd, bool compute, u64 program);
+    void Time(VkCommandBuffer cmd, Timed what);
     struct TimeOf { u64 times = 0, ns = 0; };
     mutable std::mutex times_lock_;
-    std::map<std::pair<bool, u64>, TimeOf> times_of_;
+    std::map<Timed, TimeOf> times_of_;
     void BeginPass(const Pass& p);
     void DestroyBufferNow(Buffer& b, std::shared_ptr<const void> owner = {});
     // Shared buffers and descriptor pools: `used` ones in the order they were filled, the last one being

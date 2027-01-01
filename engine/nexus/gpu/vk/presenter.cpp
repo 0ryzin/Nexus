@@ -280,7 +280,7 @@ std::string Presenter::Present(const GuestFrame& frame, WorkLock* lock) {
         std::memcpy(staging.map, rgba.data(), rgba.size());
     }
     // the picture into an image of the presenter's own, while the target is certain to be there
-    if (!dev_.Record([&](VkCommandBuffer cmd) {
+    if (!dev_.As("a picture for the window").Record([&](VkCommandBuffer cmd) {
         ImageBarrier(f, cmd, src_, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
                      VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
         if (on_device) { // the texels' bytes as they are, whatever the target's format is called
@@ -348,7 +348,7 @@ std::string Presenter::Present(const GuestFrame& frame, WorkLock* lock) {
     }
     LookBack();
     const bool look = !pixels_batch_ && presented_ % 8 == 0 && (pixels_.buffer || dev_.CreateBuffer(kAcross * kDown * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, pixels_, why, true));
-    const bool ok = dev_.Record([&](VkCommandBuffer cmd) {
+    const bool ok = dev_.As("a picture for the window").Record([&](VkCommandBuffer cmd) {
         if (look) {
             VkBufferImageCopy at[kAcross * kDown]{};
             for (u32 k = 0; k < kAcross * kDown; ++k) {

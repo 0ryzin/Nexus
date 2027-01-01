@@ -5322,7 +5322,7 @@ int main(int argc, char** argv) {
     }
     if (dev->busy_ns()) { // the clock: draws and launches by their programs
         const std::string most = dev->BusyMostFor();
-        CHECK(most.find("draws with pixel program") != std::string::npos && most.find("launches of program") != std::string::npos && most.find("copies") != std::string::npos, "the card's time by program:%s", most.c_str());
+        CHECK(most.find("draws with pixel program") != std::string::npos && most.find("launches of program") != std::string::npos && most.find("targets brought from memory") != std::string::npos && most.find("memory brought into the card's own for programs") != std::string::npos && most.find("groups of") != std::string::npos, "the card's time by program:%s", most.c_str());
         if (std::getenv("NEXUS_TEST_TIMES")) std::printf("%.0f ms in all%s\n", double(dev->busy_ns()) / 1e6, most.c_str());
     }
     std::printf("%d checks, %d failures\n", checks, failures);

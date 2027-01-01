@@ -692,7 +692,7 @@ void Device::BeginPass(const Pass& p) {
 }
 
 void Device::EndPass() {
-    if (in_pass_) { f_.vkCmdEndRenderPass(cmd_); Time(cmd_, false, 0); }
+    if (in_pass_) { f_.vkCmdEndRenderPass(cmd_); From(cmd_, kPasses); }
     in_pass_ = false;
 }
 
@@ -820,30 +820,33 @@ void Device::Serialise() {
     f_.vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
 }
 
-void Device::Time(VkCommandBuffer cmd, bool compute, u64 program) {
-    std::vector<std::pair<bool, u64>>& timed = slots_[slot_].timed;
-    if (!times_ || cmd != cmd_ || timed.size() >= kTimed || (timed.empty() ? !program : timed.back() == std::pair{compute, program})) return;
-    timed.push_back({compute, program});
+void Device::Time(VkCommandBuffer cmd, Timed what) {
+    std::vector<Timed>& timed = slots_[slot_].timed;
+    if (!times_ || cmd != cmd_ || timed.size() >= kTimed || (!timed.empty() && timed.back() == what)) return;
+    if (timed.size() + 1 == kTimed) what = {2, reinterpret_cast<u64>(kFull)}; // (told as what it is, and not as the last one's)
+    timed.push_back(what);
     f_.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, times_, (2 + kTimed) * slot_ + 1 + static_cast<u32>(timed.size()));
 }
 
 std::string Device::BusyMostFor() const {
-    std::vector<std::pair<std::pair<bool, u64>, TimeOf>> all;
-    { std::lock_guard<std::mutex> g(times_lock_); all.assign(times_of_.begin(), times_of_.end()); }
+    std::vector<std::pair<Timed, TimeOf>> all;
+    std::lock_guard<std::mutex> g(times_lock_);
+    all.assign(times_of_.begin(), times_of_.end());
     std::sort(all.begin(), all.end(), [](const auto& a, const auto& b) { return a.second.ns > b.second.ns; });
     std::string out;
-    for (size_t k = 0; k < all.size() && k < 24; ++k) {
-        char b[160];
+    for (size_t k = 0; k < all.size() && k < 40; ++k) {
+        char b[240];
         const auto& [what, t] = all[k];
-        if (what.second) std::snprintf(b, sizeof b, "\n    %.0f ms, %llu times: %s program 0x%llx", static_cast<double>(t.ns) / 1e6, static_cast<unsigned long long>(t.times), what.first ? "launches of" : "draws with pixel", static_cast<unsigned long long>(what.second));
-        else std::snprintf(b, sizeof b, "\n    %.0f ms, %llu times: copies, clears and all else", static_cast<double>(t.ns) / 1e6, static_cast<unsigned long long>(t.times));
+        if (what.first < 2) std::snprintf(b, sizeof b, "\n    %.0f ms, %llu times: %s program 0x%llx", static_cast<double>(t.ns) / 1e6, static_cast<unsigned long long>(t.times), what.first ? "launches of" : "draws with pixel", static_cast<unsigned long long>(what.second));
+        else std::snprintf(b, sizeof b, "\n    %.0f ms, %llu times: %s", static_cast<double>(t.ns) / 1e6, static_cast<unsigned long long>(t.times), reinterpret_cast<const char*>(what.second));
         out += b;
+        if (const auto it = what.first < 2 ? about_.find(what.second) : about_.end(); it != about_.end()) out += " (" + it->second + ")";
     }
     return out;
 }
 
 void Device::Mark(VkCommandBuffer cmd, const DeviceMark& m) {
-    Time(cmd, m.compute, m.compute ? m.program[0] : m.program[1] ? m.program[1] : m.program[0]);
+    Time(cmd, {static_cast<u8>(m.compute), m.compute ? m.program[0] : m.program[1] ? m.program[1] : m.program[0]});
     if (!set_checkpoint_) return;
     marks_[++mark_ % marks_.size()] = m;
     set_checkpoint_(cmd, reinterpret_cast<const void*>(static_cast<uintptr_t>(mark_)));
@@ -935,7 +938,7 @@ bool Device::Retire(bool wait, std::string& why) {
             for (size_t k = 0; k <= at.size(); ++k) { // what one began goes on to the next
                 const u64 to = k < at.size() ? at[k] & time_mask_ : end;
                 if (to <= from) continue;
-                TimeOf& t = times_of_[k ? s.timed[k - 1] : std::pair<bool, u64>{}];
+                TimeOf& t = times_of_[k ? s.timed[k - 1] : Timed{2, reinterpret_cast<u64>(kOther)}];
                 ++t.times;
                 t.ns += static_cast<u64>(static_cast<double>(to - from) * tick_ns_);
                 from = to;

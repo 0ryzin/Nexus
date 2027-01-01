@@ -762,7 +762,7 @@ std::string VulkanRenderer::MirrorImages(const std::vector<ImageRecordsOf>& of, 
         if (write && std::find(written_mirrors_.begin(), written_mirrors_.end(), m) == written_mirrors_.end()) written_mirrors_.push_back(m);
     }
     std::string why;
-    if (!written_mirrors_.empty() && !dev_.Record([&](VkCommandBuffer cmd) { // (work before this may still read them)
+    if (!written_mirrors_.empty() && !dev_.As("images of programs written on").Record([&](VkCommandBuffer cmd) { // (work before this may still read them)
             VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
             b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
             b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
@@ -2468,7 +2468,7 @@ bool VulkanRenderer::CopyDepth(const BlitCall& b, AddressSpace& as, std::string&
         if (!surfaces_.OnlyMirrors(dst->place)) return false;
         if (why = surfaces_.Supersede(as, *dst); !why.empty()) return false; // what is newest there now goes first
     }
-    const bool ok = dev_.Record([&](VkCommandBuffer cmd) {
+    const bool ok = dev_.As("a target copied to a target").Record([&](VkCommandBuffer cmd) {
         const Functions& f = dev_.fn();
         const VkImageCopy r{{src->aspect, 0, 0, 1}, {b.src.x0, b.src.y0, 0}, {dst->aspect, 0, 0, 1}, {b.dst.x0, b.dst.y0, 0}, {static_cast<u32>(w), static_cast<u32>(h), 1}};
         ForCopy(f, cmd, *src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, false);
@@ -2549,7 +2549,7 @@ bool VulkanRenderer::MoveRect(const RectCopy& r, AddressSpace& as, std::string& 
     if (in_memory && !(from = view_.Find(r.src.address + from_lo, from_hi - from_lo))) return false; // (the table may be new)
     RectCopy c = r;
     if (r.data) { c.src = RectSide{}; c.src.pitch_bytes = r.row_bytes; }
-    const bool ok = dev_.Record([&](VkCommandBuffer cmd) { mover_.Record(cmd, c, from - from_lo, to - to_lo); }, why);
+    const bool ok = dev_.As("rows and blocks moved").Record([&](VkCommandBuffer cmd) { mover_.Record(cmd, c, from - from_lo, to - to_lo); }, why);
     dev_.DestroyBuffer(staging);
     if (!ok) return false;
     if (in_memory) { if (!batch_in_place_) uses_.Clear(); batch_in_place_ = true; NoteInPlace(in, false); }
@@ -2596,7 +2596,7 @@ bool VulkanRenderer::MoveInPieces(const RectCopy& r, u64 from_lo, u64 from_hi, u
     if (!dev_.Transient(n_out, 256, b, why)) { dev_.DestroyBuffer(a); return false; }
     RectCopy c = r;
     if (r.data) { c.src = RectSide{}; c.src.pitch_bytes = r.row_bytes; std::memcpy(a.map, r.data, n_in); }
-    const bool ok = a.address && b.address && dev_.Record([&](VkCommandBuffer cmd) {
+    const bool ok = a.address && b.address && dev_.As("rows and blocks moved, in several pieces").Record([&](VkCommandBuffer cmd) {
         const Functions& f = dev_.fn();
         VkMemoryBarrier m{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         m.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
@@ -2649,7 +2649,7 @@ bool VulkanRenderer::CopyDrawnRect(const RectCopy& r, AddressSpace& as, std::str
     if (src && dst) {
         if (src->color.bpp != dst->color.bpp || !src->place || !dst->place || src->place.Overlaps(dst->place)) return false;
         const VkImageCopy c{layer(from_slice), offset(*src, r.src), layer(to_slice), offset(*dst, r.dst), {r.row_bytes / dst->color.bpp, r.rows, 1}};
-        const bool ok = dev_.Record([&](VkCommandBuffer cmd) {
+        const bool ok = dev_.As("a slice copied to a slice").Record([&](VkCommandBuffer cmd) {
             const Functions& f = dev_.fn();
             ForCopy(f, cmd, *src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, false);
             ForCopy(f, cmd, *dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, false);
@@ -2682,7 +2682,7 @@ bool VulkanRenderer::CopyDrawnRect(const RectCopy& r, AddressSpace& as, std::str
             at = staging.offset;
         }
         const VkBufferImageCopy c{at, row / bpp, 0, layer(to_slice), offset(*dst, r.dst), {r.row_bytes / bpp, r.rows, 1}};
-        const bool ok = dev_.Record([&](VkCommandBuffer cmd) {
+        const bool ok = dev_.As("rows copied into a target").Record([&](VkCommandBuffer cmd) {
             const Functions& f = dev_.fn();
             ForCopy(f, cmd, *dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, false);
             f.vkCmdCopyBufferToImage(cmd, from, dst->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
@@ -2702,7 +2702,7 @@ bool VulkanRenderer::CopyDrawnRect(const RectCopy& r, AddressSpace& as, std::str
         VkDeviceSize at = 0;
         if (!view_.Reach(as, r.dst.address, span, to, at) || at % bpp || at % 4) return false;
         const VkBufferImageCopy c{at, r.dst.pitch_bytes / bpp, 0, layer(from_slice), offset(*src, r.src), {r.row_bytes / bpp, r.rows, 1}};
-        const bool ok = dev_.Record([&](VkCommandBuffer cmd) {
+        const bool ok = dev_.As("a target copied into rows").Record([&](VkCommandBuffer cmd) {
             const Functions& f = dev_.fn();
             ForCopy(f, cmd, *src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, false);
             f.vkCmdCopyImageToBuffer(cmd, src->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, to, 1, &c);
@@ -2803,7 +2803,7 @@ bool VulkanRenderer::Blit(const BlitCall& b, AddressSpace& as, std::string& why)
     if (why = surfaces_.Get(as, c, SampleCell{}, dst); !why.empty()) return false;
     const Functions& f = dev_.fn();
     std::string record_error;
-    const bool ok = dev_.Record([&](VkCommandBuffer cmd) {
+    const bool ok = dev_.As("a copy of the 2D engine").Record([&](VkCommandBuffer cmd) {
         if (!loaded.colors.empty()) if (record_error = loaded.RecordUpload(cmd); !record_error.empty()) return;
         if (record_error = surf.RecordUpload(cmd); !record_error.empty()) return;
         const auto barrier = [&](CachedSurface& s, VkImageLayout to, VkAccessFlags access, bool back) {
@@ -2920,7 +2920,7 @@ bool VulkanRenderer::CopyBytes(u64 from, u64 to, u64 size, AddressSpace& as) {
     if (!view_.Reach(as, to, size, b, bt)) return false;
     if (!newest && !view_.Find(from, size, a, at)) return false; // (the table may be new)
     std::string why;
-    const bool ok = dev_.Record([&](VkCommandBuffer cmd) {
+    const bool ok = dev_.As("a copy of bytes").Record([&](VkCommandBuffer cmd) {
         const Functions& f = dev_.fn();
         VkMemoryBarrier m{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         m.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
@@ -2954,7 +2954,7 @@ bool VulkanRenderer::FillBytes(u64 to, u64 size, u32 word, AddressSpace& as) {
     if (over) { surfaces_.Uses(over); b = over->mirror.buffer; at = over->mirror.offset + (to - over->address); }
     else if (!surfaces_.FlushPlace(out, &as).empty() || !view_.Reach(as, to, size, b, at)) return false;
     std::string why;
-    if (at & 3 || !dev_.Record([&](VkCommandBuffer cmd) {
+    if (at & 3 || !dev_.As("memory cleared").Record([&](VkCommandBuffer cmd) {
         const Functions& f = dev_.fn();
         VkMemoryBarrier m{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         m.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
@@ -3149,6 +3149,11 @@ std::string VulkanRenderer::Dispatch(const ComputeCall& c, AddressSpace& as) {
         f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.layout, 0, 1, &set, 0, nullptr);
         if (sh.uses_pool) { const VkDescriptorSet pool = pool_->set(); f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.layout, 1, 1, &pool, 0, nullptr); }
         dev_.Mark(cmd, {true, {c.program_address, 0}, {c.grid[0], c.grid[1], c.grid[2]}, c.shader->cache_key});
+        if (!dev_.Told(c.program_address)) {
+            char b[160];
+            std::snprintf(b, sizeof b, "the first of %u x %u x %u groups of %u x %u x %u%s; %s", c.grid[0], c.grid[1], c.grid[2], sh.iface.compute_block[0], sh.iface.compute_block[1], sh.iface.compute_block[2], c.indirect ? ", by the card" : "", gw.writes() ? "writes to memory" : "writes images alone");
+            dev_.Tell(c.program_address, b + texset.Describe().substr(0, 400));
+        }
         for (const DispatchPart& d : parts) {
             if (c.indirect) f.vkCmdDispatchIndirect(cmd, c.indirect_packed ? grid_words.buffer : grid_buffer, c.indirect_packed ? grid_words.offset : grid_offset);
             else if (parts.size() == 1) f.vkCmdDispatch(cmd, d.count[0], d.count[1], d.count[2]);

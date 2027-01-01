@@ -154,7 +154,7 @@ std::string Counters::Prepare(bool samples, Queries& q) {
     if (next_ == 0) samples_ready_ = statistics_ready_ = false;
     const bool reset_samples = count_samples_ && samples && !samples_ready_, reset_statistics = count_statistics_ && !statistics_ready_;
     if (reset_samples || reset_statistics) {
-        const bool ok = dev_.Record([&](VkCommandBuffer cmd) {
+        const bool ok = dev_.As("counts of queries").Record([&](VkCommandBuffer cmd) {
             if (reset_samples) dev_.fn().vkCmdResetQueryPool(cmd, samples_, 0, kQueries);
             if (reset_statistics) dev_.fn().vkCmdResetQueryPool(cmd, statistics_, 0, kQueries);
         }, why);
