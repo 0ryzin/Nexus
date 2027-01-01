@@ -291,6 +291,7 @@ public:
     // The depth surface that the 2D engine's surface is, dirty or not, or null.
     CachedSurface* FindDepth(const AddressSpace& as, const BlitSurface& b) const;
     bool Latest(const AddressSpace& as, BlitSurface& b, u64 other_than) const; // Renderer::LatestPicture
+    std::string Sizes(const AddressSpace& as, u32 format) const; // Renderer::PictureSizes
     // The picture at `address` gets new texels, all of them, from the processor: what is only in its image is not needed any more.
     void Overwritten(const AddressSpace& as, u64 address, u64 row_bytes, u32 rows);
     u64 overwritten = 0;

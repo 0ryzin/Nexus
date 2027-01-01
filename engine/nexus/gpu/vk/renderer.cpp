@@ -220,7 +220,6 @@ void UnsupportedState(const u32* regs, bool fills_rectangles, std::vector<std::s
         {0x0DD0, 3, 0, "iterated blending (SET_ITERATED_BLEND)"},
         {0x0DF8, 0x1FFFF, 0, "a window offset (SET_WINDOW_OFFSET_X)"},
         {0x0DFC, 0x3FFFF, 0, "a window offset (SET_WINDOW_OFFSET_Y)"},
-        {0x0F40, 1, 0, "constant colour rendering (SET_CONSTANT_COLOR_RENDERING)"},
         {0x113C, 3, 0, "filling through a triangle (SET_FILL_VIA_TRIANGLE)"},
         {0x11F0, 1, 0, "target layers offset by the viewport (SET_OFFSET_RENDER_TARGET_INDEX)"},
         {0x1354, 1, 0, "a colour key (SET_GLOBAL_COLOR_KEY)"},

@@ -1603,6 +1603,20 @@ int main(int argc, char** argv) {
         CHECK(run(2, 0.3f) == int(kW * kH), "alpha 0.25 < 0.3 (D3D numbering): every pixel drawn");
     }
 
+    { // 18b: one colour for every pixel (SET_CONSTANT_COLOR_RENDERING), whatever the program computes
+        Rig r(&renderer);
+        r.Setup(colours, 0.25f);
+        r.Target(0xD5, true, kW * 4);
+        r.Inc(0x0F40, {1, Fb(1.0f), Fb(0.0f), Fb(0.2f), Fb(0.6f)});
+        r.Draw();
+        CHECK(r.Submit(gap), "constant colour: %s", gap.c_str());
+        const auto px = read_px(r);
+        int bad = 0;
+        const u8 want[4] = {255, 0, 51, 153};
+        for (u32 i = 0; i < kW * kH; ++i) bad += std::memcmp(&px[i * 4], want, 4) != 0;
+        CHECK(bad == 0, "constant colour: %d pixels differ (%u %u %u %u)", bad, px[0], px[1], px[2], px[3]);
+    }
+
     { // 19: a logic operation (XOR) on an A8B8G8R8 target: the pixel's bits XOR the old bytes
         Rig r(&renderer);
         const float red[3][4] = {{1, 0, 0, 0}, {1, 0, 0, 0}, {1, 0, 0, 0}};

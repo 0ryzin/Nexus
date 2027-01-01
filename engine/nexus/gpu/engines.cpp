@@ -960,6 +960,11 @@ private:
                 iface.alpha_ref = std::bit_cast<float>(regs_[0x1310 / 4]);
                 if (iface.color_output[0] != shader::AttrType::Float) iface.alpha_func = 7; // (integers have no alpha test: OpenGL's rule)
             }
+            if (st.stage == shader::SpirvStage::Fragment && (regs_[0x0F40 / 4] & 1)) { // SET_CONSTANT_COLOR_RENDERING, _RED .. _ALPHA
+                iface.constant_color = true;
+                iface.constant_targets = std::min(ct & 0xF, 8u);
+                for (u32 k = 0; k < 4; ++k) iface.constant_rgba[k] = regs_[0x0F44 / 4 + k];
+            }
             if (st.stage == shader::SpirvStage::Fragment) iface.dual_source = DualSource();
             if (st.stage == shader::SpirvStage::Fragment) iface.flat_colors = regs_[0x12D4 / 4] == 1 || regs_[0x12D4 / 4] == 0x1D00; // SET_SHADE_MODE
             if (st.stage == shader::SpirvStage::Fragment) iface.color_saturate = regs_[0x13A8 / 4] & 0x33333333; // SET_PS_SATURATE
@@ -1636,7 +1641,7 @@ private:
     }
     // A picture, stretched over a texture (`format`: the texture's; the picture has its own).
     bool Stretch(const BlitSurface& from, const TextureHeader& out, u32 format, Ctx& c) {
-        const struct { u32 width, height; } in{from.width, from.height};
+        const struct { u32 width, height; } in{from.x1 ? static_cast<u32>(from.x1) : from.width, from.y1 ? static_cast<u32>(from.y1) : from.height}; // (what of it is the picture)
         // through the 2D engine: on the device where the picture is there, and with its filter
         const std::unique_ptr<Engine> copy = MakeEngine(0x902D);
         const auto surface = [&](u32 b, u32 of, u64 address, u32 width, u32 height, bool pitch, u32 pitch_bytes, const BlockLinear& bl) {
@@ -1645,7 +1650,7 @@ private:
             for (const auto& [m, v] : set) if (copy->Write(m, v, c) != Exec::Done) return false;
             return true;
         };
-        if (!surface(0x230, from.format, from.address, in.width, in.height, from.pitch, from.pitch_bytes, from.bl) ||
+        if (!surface(0x230, from.format, from.address, from.width, from.height, from.pitch, from.pitch_bytes, from.bl) ||
             !surface(0x200, format, out.address, out.width, out.height, out.version == TicVersion::Pitch, out.pitch, BlockLinear{out.width * 4, out.height, 1, out.block_height_log2, out.block_depth_log2})) return false;
         const u64 du = (u64{in.width} << 32) / out.width, dv = (u64{in.height} << 32) / out.height;
         const bool same = in.width == out.width && in.height == out.height;
@@ -1781,19 +1786,30 @@ private:
         }
         return FilmStandIn(call, iface, c);
     }
+    // The finished picture, in this order: what was drawn last of that size, what a program wrote last of it, and only then what goes into
+    // the network. (That may be anything: what Ocarina of Time's pass reads beside the picture is how each place of it moves.)
     bool ShowScene(const TextureHeader& in, const TextureHeader& out, Ctx& c) {
         BlitSurface from;
         from.format = 0xE0;
         from.width = in.width;
         from.height = in.height;
-        const bool finished = c.gpu.renderer->LatestPicture(c.as, from, out.address);
-        if (!finished) {
-            from.address = in.address;
-            from.bl = BlockLinear{in.width * 4, in.height, 1, in.block_height_log2, in.block_depth_log2};
+        const char* which = "the picture is shown as it was drawn";
+        if (!c.gpu.renderer->LatestPicture(c.as, from, out.address)) {
+            const BlitSurface* made = nullptr;
+            for (const BlitSurface& s : written_) if (!made && s.address && s.address != out.address && s.format == 0xE0 && s.width == in.width && s.height == in.height) made = &s;
+            if (made) {
+                from = *made;
+                which = "the picture is shown as a program made it";
+            } else {
+                from.address = in.address;
+                from.bl = BlockLinear{in.width * 4, in.height, 1, in.block_height_log2, in.block_depth_log2};
+                which = "what goes into it is shown";
+            }
+            c.gpu.TellOnce("no picture of " + std::to_string(in.width) + "x" + std::to_string(in.height) + " was drawn before a neural network; the last ones of its format: " + c.gpu.renderer->PictureSizes(c.as, 0xE0));
         }
         if (!Stretch(from, out, 0xE0, c)) return false;
         c.gpu.TellOnce("the game smooths its picture with a neural network (" + std::to_string(in.width) + "x" + std::to_string(in.height) + " to " + std::to_string(out.width) + "x" +
-                       std::to_string(out.height) + "), which NEXUS does not run yet: " + (finished ? "the picture is shown as it was drawn" + std::string(from.address == in.address ? ", which is what goes into it" : "") : "what goes into it is shown"));
+                       std::to_string(out.height) + "), which NEXUS does not run yet: " + which + (from.address == in.address ? ", which is what goes into it" : ""));
         return true;
     }
     // Compiles the program and runs it over the call's grid.
@@ -2037,9 +2053,15 @@ private:
             // the source's edges: half a step before the first sample and after the last one, in whole texels
             const i64 centre = corner ? 0 : i64{1} << 31;
             const auto edges = [&](i64 start, i64 step, u64 from, u64 origin, u32 n, i32& lo, i32& hi) {
-                if (step & 1) return false;
-                const i64 a = start + centre + static_cast<i64>(from - origin) * step - step / 2, z = a + static_cast<i64>(n) * step;
-                if ((a | z) & 0xFFFFFFFF) return false;
+                i64 a = start + centre + static_cast<i64>(from - origin) * step - step / 2, z = a + static_cast<i64>(n) * step;
+                // (a step such as 854 / 1920 has no end in binary: the last edge then misses its texel's by less than one of 2^32 parts a pixel)
+                const auto whole = [&](i64& v) {
+                    const i64 near = (v + (i64{1} << 31)) >> 32 << 32, miss = v - near;
+                    if (miss > i64{n} + 2 || miss < -(i64{n} + 2)) return false;
+                    v = near;
+                    return true;
+                };
+                if (!whole(a) || !whole(z)) return false;
                 if (!bilinear) // point samples on the edge of a texel (halving, for one): the device may take either side
                     for (u32 k = 0; k < n; ++k) {
                         const u32 part = static_cast<u32>(start + centre + static_cast<i64>(from - origin + k) * step);

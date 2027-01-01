@@ -198,6 +198,7 @@ public:
     virtual bool Blit(const BlitCall&, AddressSpace&, std::string& why) { (void)why; return false; }
     // The render target of `b`'s format and size that was drawn last, except the one at `other_than`: where it is and how it lies.
     virtual bool LatestPicture(AddressSpace&, BlitSurface& b, u64 other_than) { (void)b; (void)other_than; return false; }
+    virtual std::string PictureSizes(AddressSpace&, u32) { return {}; } // the large ones of a format, the newest first (for the log)
     // Clears targets as CLEAR_SURFACE asks. Returns an empty string, or what NEXUS cannot do yet.
     virtual std::string Clear(const ClearCall&, AddressSpace&) { return "this renderer does not clear surfaces"; }
     // Carries out the draw. Returns an empty string, or what NEXUS cannot do yet (the channel then

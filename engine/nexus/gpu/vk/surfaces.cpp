@@ -699,18 +699,31 @@ CachedSurface* SurfaceCache::FindDepth(const AddressSpace& as, const BlitSurface
 bool SurfaceCache::Latest(const AddressSpace& as, BlitSurface& b, u64 other_than) const {
     const CachedSurface* best = nullptr;
     for (const auto& [key, s] : surfaces_) {
-        if (s->is_depth || s->as_id != as.id() || s->address == other_than || !s->written_at || s->color.nv_format != b.format || s->width != b.width || s->height != b.height ||
+        if (s->is_depth || s->as_id != as.id() || s->address == other_than || !s->written_at || s->color.nv_format != b.format || s->height != b.height ||
+            s->width < b.width || (s->width != b.width && s->width != (b.width + 15) / 16 * 16) || // (a target is as wide as its blocks: 864 for a picture of 854)
             s->layers.count != 1 || s->cell.samples() > 1) continue;
         if (!best || s->written_at > best->written_at) best = s.get();
     }
     if (!best) return false;
     const ColorSurface& c = best->color;
     b.address = best->address;
+    b.x1 = static_cast<i32>(b.width);
+    b.y1 = static_cast<i32>(b.height);
+    b.width = best->width;
     b.bpp = c.bpp;
     b.pitch = c.pitch;
     b.pitch_bytes = c.pitch_bytes;
     b.bl = c.bl;
     return true;
+}
+
+std::string SurfaceCache::Sizes(const AddressSpace& as, u32 format) const {
+    std::vector<const CachedSurface*> all;
+    for (const auto& [key, s] : surfaces_) if (!s->is_depth && s->as_id == as.id() && s->written_at && s->color.nv_format == format && s->width >= 256) all.push_back(s.get());
+    std::sort(all.begin(), all.end(), [](const CachedSurface* x, const CachedSurface* y) { return x->written_at > y->written_at; });
+    std::string told;
+    for (size_t i = 0; i < all.size() && i < 12; ++i) told += (i ? ", " : "") + std::to_string(all[i]->width) + "x" + std::to_string(all[i]->height) + (all[i]->raw ? " (by a program)" : "");
+    return told.empty() ? "none" : told;
 }
 
 std::string SurfaceCache::Flush(AddressSpace& as, u64 lo, u64 hi) {

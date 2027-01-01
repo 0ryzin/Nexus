@@ -106,6 +106,10 @@ struct StageInterface {
     // .. 7 always; 7: no test).
     u32 alpha_func = 7;
     float alpha_ref = 0.0f;
+    // Pixel shaders: SET_CONSTANT_COLOR_RENDERING: every target gets this colour (its bits), whatever the program computes.
+    bool constant_color = false;
+    u32 constant_targets = 0; // how many
+    std::array<u32, 4> constant_rgba{};
     // Compute: threads per block (CTA_THREAD_DIMENSION0..2), local memory per thread and shared
     // memory per block (the launch's QMD).
     u32 compute_block[3] = {1, 1, 1};

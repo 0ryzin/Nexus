@@ -1436,7 +1436,7 @@ public:
         for (u32 t = 0; t < 8; ++t)
             if (iface_.color_broadcast) {
                 if (t < iface_.color_broadcast && WritesColor(0)) color_var_[t] = Var(ScOutput, m.Vec(ScalarOf(iface_.color_output[t]), 4), {{DecLocation, t}});
-            } else if (WritesColor(t)) {
+            } else if (WritesColor(t) || (iface_.constant_color && t < iface_.constant_targets && !iface_.dual_source)) {
                 if (!iface_.dual_source) color_var_[t] = Var(ScOutput, m.Vec(ScalarOf(iface_.color_output[t]), 4), {{DecLocation, t}});
                 else if (t < 2) color_var_[t] = Var(ScOutput, m.Vec(ScalarOf(iface_.color_output[0]), 4), {{DecLocation, 0}, {DecIndex, t}});
             } else if (t == 1 && iface_.dual_source && WritesColor(0)) // blending reads it: something known, as a component that is not written
@@ -1619,6 +1619,7 @@ public:
             const u32 vec = m.Vec(scalar, 4);
             u32 c[4];
             for (u32 k = 0; k < 4; ++k) {
+                if (iface_.constant_color) { c[k] = scalar == u32t ? m.ConstU(iface_.constant_rgba[k]) : Op(OpBitcast, scalar, {m.ConstU(iface_.constant_rgba[k])}); continue; }
                 const int reg = p_.color_reg[iface_.color_broadcast ? 0 : t][k];
                 if (reg < 0) { c[k] = scalar == m.F32() ? m.ConstF(k == 3 ? 1.0f : 0.0f) : scalar == u32t ? m.ConstU(k == 3) : Op(OpBitcast, scalar, {m.ConstU(k == 3)}); continue; } // (a component the program does not write: undefined)
                 const u32 v = m.Id();

@@ -66,12 +66,18 @@ bool Fit(float w[16], inout vec4 lo, inout vec4 hi) {
 const uint kSteps16[16] = uint[](0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64);
 const uint kSteps4[4] = uint[](0, 21, 43, 64);
 
+// An alpha of 0 or 255 that is missed counts for more than any other error.
+float Edge(float alpha, float e) { return alpha == 0 || alpha == 255 ? 1e6 * min(e * e, 1) : 0; }
+
 // ---- mode 6 ----
 struct Six { uvec4 lo, hi; uint index[16]; float error; }; // ends of 8 bits, whose lowest one is the same for all four
 uvec4 Seven(vec4 e, bool opaque) { // the nearest with one low bit for all
     const uvec4 a = uvec4(clamp(round(e / 2), vec4(0), vec4(127))) * 2, b = uvec4(clamp(round((e - 1) / 2), vec4(0), vec4(127))) * 2 + 1;
     const vec4 da = vec4(a) - e, db = vec4(b) - e;
-    return opaque || dot(db, db) < dot(da, da) ? b : a; // (255 is odd)
+    // (what is not there at all stays so, and what is opaque too: a picture of signs whose empty parts had an alpha of 1 showed as a box)
+    if (opaque || e.a >= 254.5) return b;
+    if (e.a < 0.5) return a;
+    return dot(db, db) < dot(da, da) ? b : a;
 }
 void Steps6(inout Six s) {
     const vec4 lo = vec4(s.lo), d = vec4(s.hi) - lo;
@@ -84,7 +90,7 @@ void Steps6(inout Six s) {
         for (uint k = max(best, 1) - 1; k <= min(best + 1, 15); ++k) {
             const uvec4 v = (s.lo * (64 - kSteps16[k]) + s.hi * kSteps16[k] + 32) >> 6;
             const vec4 e = vec4(v) - px[i];
-            const float q = dot(e, e);
+            const float q = dot(e, e) + Edge(px[i].a, e.a);
             if (q < least) { least = q; s.index[i] = k; }
         }
         s.error += least;
@@ -137,7 +143,7 @@ void Try5(uint alone, inout Five best) {
             float l = 1e30, o = 1e30;
             for (uint k = 0; k < 4; ++k) {
                 const vec3 e = steps[k] - p.rgb;
-                const float q = dot(e, e), r = (ones[k] - p.a) * (ones[k] - p.a);
+                const float q = dot(e, e), r = (ones[k] - p.a) * (ones[k] - p.a) + (alone == 3 ? Edge(p.a, ones[k] - p.a) : 0);
                 if (q < l) { l = q; s.colours[i] = k; }
                 if (r < o) { o = r; s.other[i] = k; }
             }
@@ -186,7 +192,7 @@ uvec2 One(uint k) { // BC4, of one component: two ends and six steps between the
 void main() {
     const uint nx = (c.width + 3) / 4, ny = (c.height + 3) / 4;
     if (gl_GlobalInvocationID.x >= nx || gl_GlobalInvocationID.y >= ny) return;
-    bool same = true;
+    bool same = true, edge = false;
     float alpha = 255;
     for (uint i = 0; i < 16; ++i) {
         const uint x = min(gl_GlobalInvocationID.x * 4 + (i & 3), c.width - 1), y = min(gl_GlobalInvocationID.y * 4 + (i >> 2), c.height - 1);
@@ -194,6 +200,7 @@ void main() {
         px[i] = vec4(t & 0xFF, t >> 8 & 0xFF, t >> 16 & 0xFF, t >> 24);
         same = same && px[i] == px[0];
         alpha = min(alpha, px[i].a);
+        edge = edge || px[i].a == 0 || px[i].a == 255;
     }
     const uint n = gl_GlobalInvocationID.y * nx + gl_GlobalInvocationID.x;
     if (c.what != 0) {
@@ -231,7 +238,7 @@ void main() {
         Five five;
         five.error = six.error;
         five.alone = 4;
-        for (uint k = opaque ? 0 : 3; ; k = k == 3 ? 0 : k + 1) { Try5(k, five); if (k == 2) break; }
+        for (uint k = opaque ? 0 : 3; ; k = k == 3 ? 0 : k + 1) { Try5(k, five); if (k == 2 || (k == 3 && edge)) break; } // (alpha by itself meets its two ends exactly)
         if (five.alone < 4) Put5(five);
     }
     for (uint k = 0; k < 4; ++k) Words(c.to).w[n * 4 + k] = bits[k];

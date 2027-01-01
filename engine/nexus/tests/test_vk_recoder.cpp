@@ -154,6 +154,9 @@ int main() {
                         const int d = got[i + c] - want[i + (what ? (c ? what >> 8 : what & 0xFF) - 1 : c)];
                         sum += d * d; ++count; worst = std::max(worst, std::abs(d));
                     }
+                int lost = 0; // what is not there at all, or opaque, stays so
+                for (size_t i = 3; !what && i < want.size(); i += 4) lost += (want[i] == 0 || want[i] == 255) && got[i] != want[i];
+                CHECK(!lost, "%ux%u: %d texels are not quite clear or opaque any more", s.w, s.h, lost);
                 const double psnr = sum ? 10 * std::log10(255.0 * 255.0 * double(count) / sum) : 99;
                 std::printf("%s, blocks of %ux%u, %s %x: %.1f dB, worst %d\n", kind == 2 ? "near colours" : "any colours", s.w, s.h, what ? "components" : "BC7", what, psnr, worst);
                 CHECK(psnr > (kind == 2 && s.w % 4 == 0 ? (what ? 45 : 36) : (what ? 32 : 17)), "%ux%u, %x: %.1f dB", s.w, s.h, what, psnr);

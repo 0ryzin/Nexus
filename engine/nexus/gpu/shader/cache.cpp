@@ -88,11 +88,12 @@ template <typename H> void HashIface(H& h, const StageInterface& i) {
     h.U32(i.color_saturate);
     h.U32(u32{i.window_width} | u32{i.window_height} << 16);
     h.U32(u32{i.clip_z} | u32{i.color_broadcast} << 8 | u32{i.flat_colors} << 16 | u32{i.alpha_to_red} << 24);
+    if (i.constant_color) { h.U32(0x434F4C52u + i.constant_targets); for (u32 v : i.constant_rgba) h.U32(v); }
     if (i.ampere) h.U32(0x414D5045u);
     if (i.indirect) { h.U32(0x494E4452u + i.ids_keep_base); h.U32(i.base_vertex_word); h.U32(i.base_instance_word); }
 }
 bool SameIface(const StageInterface& a, const StageInterface& b) {
-    return a.indirect == b.indirect && a.ids_keep_base == b.ids_keep_base && a.base_vertex_word == b.base_vertex_word && a.base_instance_word == b.base_instance_word && a.vertex_input == b.vertex_input && a.color_output == b.color_output && a.cbuf_binding_base == b.cbuf_binding_base &&
+    return a.constant_color == b.constant_color && a.constant_targets == b.constant_targets && a.constant_rgba == b.constant_rgba && a.indirect == b.indirect && a.ids_keep_base == b.ids_keep_base && a.base_vertex_word == b.base_vertex_word && a.base_instance_word == b.base_instance_word && a.vertex_input == b.vertex_input && a.color_output == b.color_output && a.cbuf_binding_base == b.cbuf_binding_base &&
            a.texture_binding_base == b.texture_binding_base && a.y_negate == b.y_negate && a.geometry_input_vertices == b.geometry_input_vertices &&
            a.tess_domain == b.tess_domain && a.tess_spacing == b.tess_spacing && a.tess_cw == b.tess_cw && a.tess_points == b.tess_points &&
            a.global_table_binding == b.global_table_binding && a.texture_kind == b.texture_kind && a.texture_buffer == b.texture_buffer && a.texture_rect == b.texture_rect && a.texture_absent == b.texture_absent && a.texture_compare == b.texture_compare && a.first_program == b.first_program && a.missing_inputs == b.missing_inputs && a.passed == b.passed &&
@@ -568,7 +569,8 @@ bool ShaderCache::Save(const std::string& path, std::string* error) const {
             x.U32(e->iface.image_binding);
             x.U32(static_cast<u32>(e->iface.image_shape.size()));
             for (u32 s : e->iface.image_shape) x.U32(s);
-            x.U32(e->iface.alpha_func);
+            x.U32(e->iface.alpha_func | u32{e->iface.constant_color} << 3 | e->iface.constant_targets << 4);
+            if (e->iface.constant_color) for (u32 v : e->iface.constant_rgba) x.U32(v);
             x.U32(std::bit_cast<u32>(e->iface.alpha_ref));
             for (u32 k = 0; k < 3; ++k) x.U32(e->iface.compute_block[k]);
             x.U32(e->iface.compute_local_bytes);
@@ -736,7 +738,11 @@ bool ShaderCache::Load(const std::string& path, std::string* reason, const std::
         const u32 shapes = x.U32();
         if (!x.ok || shapes > 4096) { stopped = "bad entry " + std::to_string(k); break; }
         for (u32 i = 0; i < shapes; ++i) e->iface.image_shape.push_back(x.U32());
-        e->iface.alpha_func = x.U32() & 7;
+        const u32 output = x.U32();
+        e->iface.alpha_func = output & 7;
+        e->iface.constant_color = output >> 3 & 1;
+        e->iface.constant_targets = output >> 4 & 15;
+        if (e->iface.constant_color) for (u32& v : e->iface.constant_rgba) v = x.U32();
         e->iface.alpha_ref = std::bit_cast<float>(x.U32());
         for (u32 k = 0; k < 3; ++k) e->iface.compute_block[k] = x.U32();
         e->iface.compute_local_bytes = x.U32();

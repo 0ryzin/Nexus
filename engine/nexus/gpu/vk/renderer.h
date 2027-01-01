@@ -66,6 +66,7 @@ public:
     const TexturePool* texture_pool() const { return pool_.get(); }
     u64 recoded() const { return recoder_.recoded; } // levels of textures made into BC
     bool LatestPicture(AddressSpace& as, BlitSurface& b, u64 other_than) override { return surfaces_.Latest(as, b, other_than); }
+    std::string PictureSizes(AddressSpace& as, u32 format) override { return surfaces_.Sizes(as, format); }
     u64 blits() const { return blits_; }
     std::string Dispatch(const ComputeCall& call, AddressSpace& as) override;
     void Undescribed() { explained_.clear(); } // (tests)

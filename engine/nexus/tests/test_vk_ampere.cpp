@@ -621,15 +621,18 @@ int main() {
     // 4b: the last pass of a neural network that smooths the picture (it uses the matrix units, which are not there): what was drawn
     // last with the size of its input is put where its output belongs, in the same size and stretched; without such a picture,
     // its input. The launch's semaphore is released all the same.
-    for (u32 round = 0; round < 3; ++round) {
+    // (Round 3: the picture is narrower than its target, whose width is that of whole blocks: Ocarina of Time's of 854x480.)
+    for (u32 round = 0; round < 4; ++round) {
         Rig r(&renderer);
         std::vector<std::string> told;
         r.gpu.on_unknown = [&](const std::string& t) { told.push_back(t); };
-        const u32 w = round == 1 ? 128 : kW, h = round == 1 ? 64 : kH;
+        const bool drawn = round != 2;
+        const u32 w = round == 1 ? 128 : round == 3 ? kW - 6 : kW, h = round == 1 ? 64 : kH;
+        const u64 blits = renderer.blits();
         const u64 input = kTarget + 0x8000;
         std::vector<u32> hdr(kW * kH, 0x3C0u | 0x3C0u << 11 | 0x1E0u << 22); // (1, 1, 1)
         r.Put(input, hdr.data(), hdr.size() * 4);
-        if (round < 2) {
+        if (drawn) {
             r.Setup(colours);
             shader_programs::Header ph = PixelHeader();
             a::Asm ps;
@@ -641,7 +644,7 @@ int main() {
         a::Asm cs;
         cs << a::Raw(0x83B) << a::Exit();
         r.Program(kPrograms + 0x2000, nullptr, cs);
-        const tic_tsc::Words in = tic_tsc::BlockLinear(0x20, 7, input, kW, kH, 1, 1), out = tic_tsc::BlockLinear(0x21, 7, kTexture, w, h, 1, 1);
+        const tic_tsc::Words in = tic_tsc::BlockLinear(0x20, 7, input, round == 3 ? w : kW, kH, 1, 1), out = tic_tsc::BlockLinear(0x21, 7, kTexture, w, h, 1, 1);
         r.Put(kTicPool + 5 * 32, in.w, 32);
         r.Put(kTicPool + 6 * 32, out.w, 32);
         r.Inc(1, 0x1574, {u32(kTicPool >> 32), u32(kTicPool), 16});
@@ -650,7 +653,7 @@ int main() {
         u32 q[64] = {};
         const auto set = [&](u32 hi, u32 lo, u64 v) { for (u32 k = lo; k <= hi; ++k) if (v >> (k - lo) & 1) q[k / 32] |= 1u << (k % 32); };
         set(583, 580, 3); set(1567, 1536, u32(kPrograms + 0x2000)); set(1584, 1568, (kPrograms + 0x2000) >> 32);
-        set(415, 384, w / 32); set(431, 416, h / 8); set(463, 448, 1); set(607, 592, 32); set(623, 608, 8); set(639, 624, 1);
+        set(415, 384, (w + 31) / 32); set(431, 416, h / 8); set(463, 448, 1); set(607, 592, 32); set(623, 608, 8); set(639, 624, 1);
         set(640, 640, 1); set(1055, 1024, u32(kCbuf + 0x200)); set(1072, 1056, (kCbuf + 0x200) >> 32); set(1087, 1075, 0x10);
         q[24] = u32(kBuf); q[25] = u32(kBuf >> 32) | 1u << 23 | 1u << 30; q[26] = 0xC0DE;
         r.Put(kQmd, q, 256);
@@ -663,15 +666,16 @@ int main() {
             const u32 v = r.R32(kTexture + bl.Offset(x * 4, y));
             const float got[3] = {small(v & 0x7FF, 6), small(v >> 11 & 0x7FF, 6), small(v >> 22, 5)};
             float e[3] = {1, 1, 1};
-            if (round < 2) {
-                const float nx = 2 * (x + 0.5f) / w - 1, ny = 2 * (y + 0.5f) / h - 1, b1 = (nx + 1) / 4, b2 = (ny + 1) / 4;
+            if (drawn) {
+                const float nx = 2 * (x + 0.5f) / (round == 3 ? kW : w) - 1, ny = 2 * (y + 0.5f) / h - 1, b1 = (nx + 1) / 4, b2 = (ny + 1) / 4;
                 e[0] = 1 - b1 - b2; e[1] = b1; e[2] = b2;
             }
             for (int k = 0; k < 3; ++k) bad += std::fabs(got[k] - e[k]) > 0.02f;
         }
         CHECK(!bad, "a network's stand-in, round %u: %d components differ (%08x)", round, bad, r.R32(kTexture));
         CHECK(r.R32(kBuf) == 0xC0DE, "a network's stand-in: its semaphore %x", r.R32(kBuf));
-        CHECK(told.size() == 1 && told[0].find(round < 2 ? "as it was drawn" : "what goes into it") != std::string::npos, "a network's stand-in is told: %zu, %s", told.size(), told.empty() ? "" : told[0].c_str());
+        CHECK(round != 3 || renderer.blits() == blits + 1, "a network's stand-in, round %u: on the graphics card", round);
+        CHECK(!told.empty() && told.back().find(drawn ? "as it was drawn" : "what goes into it") != std::string::npos, "a network's stand-in is told: %zu, %s", told.size(), told.empty() ? "" : told.back().c_str());
     }
     { // 4b: the same where the last pass has blocks of another size than the picture, and names what goes in only as a texture (Ocarina of Time's
       // update): what goes in is shown, and no film
