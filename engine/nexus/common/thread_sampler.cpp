@@ -6,7 +6,7 @@ namespace nexus {
 struct ThreadSampler::Impl {};
 ThreadSampler::ThreadSampler(std::string) {}
 ThreadSampler::~ThreadSampler() = default;
-std::string ThreadSampler::List(unsigned, bool) const { return {}; }
+std::string ThreadSampler::List(unsigned, Of) const { return {}; }
 } // namespace nexus
 #else
 
@@ -62,9 +62,9 @@ struct ThreadSampler::Impl {
             ++alone[{f, outside}];
             for (u64 x : std::set<u64>(chain.begin(), chain.end())) ++all[x - lo];
         }
-    } heavy, now, before; // the last looks, kLooks at most, and as many before them: how a game starts says little about how it plays
+    } heavy, slow, now, before; // the last looks, kLooks at most, and as many before them: how a game starts says little about how it plays
     static constexpr u64 kLooks = 4000;
-    u64 looks = 0, heavy_looks = 0; // in `now`, in `heavy` (all of the session)
+    u64 looks = 0, heavy_looks = 0, slow_looks = 0; // in `now`, in `heavy` and `slow` (all of the session)
     mutable std::mutex m;
     std::condition_variable cv;
     bool stop = false;
@@ -137,6 +137,8 @@ struct ThreadSampler::Impl {
         const u64 f = chain.empty() ? 0 : chain[0] - own.lo;
         now.Add(f, outside, chain, own.lo);
         if (heavy_now.load(std::memory_order_relaxed)) { heavy.Add(f, outside, chain, own.lo); ++heavy_looks; }
+        const long long last = picture_at.load(std::memory_order_relaxed);
+        if (last && std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() - last > kSlowMs) { slow.Add(f, outside, chain, own.lo); ++slow_looks; }
     }
 };
 
@@ -149,17 +151,17 @@ ThreadSampler::~ThreadSampler() {
     impl_->cv.notify_all();
     impl_->worker.join();
 }
-std::string ThreadSampler::List(unsigned most, bool heavy) const {
+std::string ThreadSampler::List(unsigned most, Of of) const {
     std::lock_guard<std::mutex> g(impl_->m);
-    Impl::Counts all = heavy ? impl_->heavy : impl_->now;
-    if (!heavy) {
+    Impl::Counts all = of == Of::Heavy ? impl_->heavy : of == Of::Slow ? impl_->slow : impl_->now;
+    if (of == Of::Last) {
         for (const auto& [k, n] : impl_->before.alone) all.alone[k] += n;
         for (const auto& [k, n] : impl_->before.all) all.all[k] += n;
     }
-    const u64 looks = heavy ? impl_->heavy_looks : impl_->looks + (impl_->before.alone.empty() ? 0 : Impl::kLooks);
+    const u64 looks = of == Of::Heavy ? impl_->heavy_looks : of == Of::Slow ? impl_->slow_looks : impl_->looks + (impl_->before.alone.empty() ? 0 : Impl::kLooks);
     if (!looks) return {};
     char b[240];
-    std::snprintf(b, sizeof b, "where the thread \"%s\" was, of %s %llu looks (places in %s):", impl_->name.c_str(), heavy ? "the pictures with much to draw," : "the last", static_cast<unsigned long long>(looks), impl_->own.name.c_str());
+    std::snprintf(b, sizeof b, "where the thread \"%s\" was, of %s %llu looks (places in %s):", impl_->name.c_str(), of == Of::Heavy ? "the pictures with much to draw," : of == Of::Slow ? "the times without a picture for 150 ms and more," : "the last", static_cast<unsigned long long>(looks), impl_->own.name.c_str());
     std::string s = b;
     const auto part = [&](u64 n) { return 100.0 * static_cast<double>(n) / static_cast<double>(looks); };
     std::vector<std::pair<u64, std::string>> v;

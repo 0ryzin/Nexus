@@ -48,6 +48,7 @@ std::string PerfLog::Open(const std::string& path, const std::string& head) {
 }
 void PerfLog::Frame(double ms, u64 draws) {
     ThreadSampler::heavy_now = draws >= kHeavy; // (the next one is like this one)
+    ThreadSampler::picture_at = std::chrono::duration_cast<std::chrono::milliseconds>(clock::now().time_since_epoch()).count();
     std::lock_guard<std::mutex> l(m_);
     frames_.push_back(static_cast<float>(ms));
     Slow s{std::chrono::duration<double>(clock::now() - begin_).count(), ms, Work::Now()};
@@ -153,8 +154,10 @@ void PerfLog::Close() {
     if (!slowest_.empty()) std::fprintf(file_, "the slowest frames, and what was done in each (some of it at the same time, by other threads):\n");
     for (const Slow& s : slowest_) std::fprintf(file_, "    %7.1f s: %7.1f ms: %s\n", s.at, s.ms, Made(s.work, 1).c_str());
     for (size_t k = 0; k < samplers_.size(); ++k) if (const std::string l = samplers_[k]->List(k ? 20 : 60); !l.empty()) std::fprintf(file_, "%s\n", l.c_str());
-    if (!samplers_.empty()) if (const std::string l = samplers_[0]->List(90, true); !l.empty()) std::fprintf(file_, "%s\n", l.c_str());
+    if (!samplers_.empty()) if (const std::string l = samplers_[0]->List(90, ThreadSampler::Of::Heavy); !l.empty()) std::fprintf(file_, "%s\n", l.c_str());
+    for (const auto& w : samplers_) if (const std::string l = w->List(24, ThreadSampler::Of::Slow); !l.empty()) std::fprintf(file_, "%s\n", l.c_str());
     samplers_.clear();
+    ThreadSampler::picture_at = 0;
     std::fclose(file_);
     file_ = nullptr;
 }

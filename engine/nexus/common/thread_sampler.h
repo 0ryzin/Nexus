@@ -18,8 +18,12 @@ public:
     ThreadSampler& operator=(const ThreadSampler&) = delete;
     // The places it was in most: by itself (or in something it called outside of the engine), and with all that it called.
     // `heavy`: only while `heavy_now` was set (pictures with much to draw: menus and loading say little about those).
-    std::string List(unsigned most, bool heavy = false) const;
+    // `Slow`: only while no picture had come for kSlowMs (what a game does while it stands still: loading, a battle's start).
+    enum class Of { Last, Heavy, Slow };
+    std::string List(unsigned most, Of of = Of::Last) const;
     static inline std::atomic<bool> heavy_now{false};
+    static constexpr long long kSlowMs = 150;
+    static inline std::atomic<long long> picture_at{0}; // when the last picture came, in ms of the steady clock; 0: none yet
 
 private:
     struct Impl;
