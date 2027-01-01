@@ -1791,6 +1791,35 @@ int main(int argc, char** argv) {
         for (u32 k = 0; k < 6; ++k) CHECK((px[(k * 4 + 1) * kW + 3] != 0) == want[k], "conditional rendering, case %u: %08X", k, px[(k * 4 + 1) * kW + 3]);
     }
 
+    { // 25c: the same pair of counts every picture: waited for the first time, and what was there before is used from then on
+        Rig r(&renderer);
+        r.Setup(colours, 1.0f);
+        r.Target(0xD5, true, kW * 4);
+        r.ClearValues(1, 1, 1, 1, 0, 0);
+        constexpr u64 kRep = kGpu + 0xC9000;
+        r.Put(kTarget, std::vector<u8>(kW * 64 * 4).data(), kW * 64 * 4);
+        r.Put(kRep, std::vector<u8>(64, 0x77).data(), 64);
+        auto report = [&](u64 at) { r.Inc(0x1B00, {u32(at >> 32), u32(at), 0, 2u | 2u << 23}); };
+        r.Inc(0x1530, {1});
+        u64 waited[3];
+        for (u32 k = 0; k < 3; ++k) { // seen in the first and the third picture: what the second and third do is the first's and the second's
+            const u64 before = renderer.waits().report;
+            r.Inc(0x1550, {0, 0, 1});
+            report(kRep);
+            if (k != 1) r.Draw();
+            report(kRep + 16);
+            r.Inc(0x1550, {u32(kRep >> 32), u32(kRep), 4});
+            r.Inc(0x10F8, {0x10}); r.Inc(0x0D6C, {u32{kW} << 16, (20 + k * 4 + 4) << 16 | (20 + k * 4)}); r.Inc(0x19D0, {0x3C});
+            r.Inc(0x1550, {0, 0, 1});
+            CHECK(r.Submit(gap), "counts of the picture before: %s", gap.c_str());
+            waited[k] = renderer.waits().report - before;
+            u32 px = 0; // (reading it, the next picture comes when this one's counts are there)
+            r.Get(kTarget + (u64{21 + k * 4} * kW + 3) * 4, &px, 4);
+            CHECK((px == ~0u) == (k < 2), "counts of the picture before, picture %u: %08x", k, px);
+        }
+        CHECK(waited[0] == 1 && !waited[1] && !waited[2], "counts of the picture before: %llu %llu %llu waits", (unsigned long long)waited[0], (unsigned long long)waited[1], (unsigned long long)waited[2]);
+    }
+
     { // 26: batching (gpu/vk/device.h): work is recorded and submitted at synchronisation points. (a) a red clear
       // and then, in the same submission, a compute launch that loads the target's first pixel through global
       // memory and stores it elsewhere: the clear must be written back first. (b) a compute launch storing

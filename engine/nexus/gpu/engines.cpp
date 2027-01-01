@@ -214,6 +214,7 @@ void Gpu::MeetWaiting(AddressSpace& as) {
 // clears, launches and copies are carried out. Modes: 0 never, 1 always, 2 when the value at the address
 // is not zero, 3 and 4 when two reports, at the address and 16 bytes on, are equal or are not (nouveau's
 // use of them for occlusion queries: the report before and the one after).
+const char* const kCountedBefore = "what is drawn only when enough of something else was seen goes by an earlier picture: nothing waits for the graphics card's counts";
 Exec RenderEnabled(const std::array<u32, 0x1000>& regs, u32 a, u32 override_method, Ctx& c, bool& on) {
     const u32 mode = regs[(a + 8) / 4] & 7, force = override_method ? regs[override_method / 4] & 3 : 0;
     if (force) { on = force == 1; return Exec::Done; }
@@ -222,6 +223,11 @@ Exec RenderEnabled(const std::array<u32, 0x1000>& regs, u32 a, u32 override_meth
     if (mode > 4) return c.Gap("render enable mode " + std::to_string(mode));
     const u64 addr = (u64{regs[a / 4] & 0xFF} << 32) | regs[(a + 4) / 4];
     u64 v[3] = {};
+    if (mode > 2 && c.gpu.renderer && c.gpu.renderer->CountedBefore(c.as, addr, v)) {
+        on = (v[0] == v[2]) == (mode == 3);
+        c.gpu.TellOnce(kCountedBefore);
+        return Exec::Done;
+    }
     if (!c.as.Read(addr, v, mode == 2 ? 8 : 24)) return c.Gap("GPU channel error: render enable condition at unmapped GPU address " + Hex(addr));
     on = mode == 2 ? v[0] != 0 : (v[0] == v[2]) == (mode == 3);
     return Exec::Done;
@@ -2306,7 +2312,8 @@ bool TuringMmeDma(u32 method, u32 value, const std::array<u32, 0x1000>& regs, Am
         const bool queue = method == 0x560;
         if (value > 0x10000 || (!queue && (at >= s.data.size() || value > s.data.size() - at))) return wrong();
         std::vector<u32> w(value);
-        if (const AddressSpace::Reading what(c.as, "what a macro asks for"); value && !c.as.Read(addr, w.data(), size_t{value} * 4)) return unmapped("reads from");
+        if (const AddressSpace::Reading what(c.as, "what a macro asks for"); value == 6 && c.gpu.renderer && c.gpu.renderer->CountedBefore(c.as, addr, w.data())) c.gpu.TellOnce(kCountedBefore);
+        else if (value && !c.as.Read(addr, w.data(), size_t{value} * 4)) return unmapped("reads from");
         if (queue) params.insert(params.end(), w.begin(), w.end());
         else std::copy(w.begin(), w.end(), s.data.begin() + at);
         return true;

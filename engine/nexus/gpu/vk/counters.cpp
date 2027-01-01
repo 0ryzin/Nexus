@@ -58,7 +58,7 @@ std::string Counters::Report(const ReportCall& r, AddressSpace& as) {
     const u32 bytes = r.four_words ? 16 : 4;
     if (!as.Find(r.address) || !as.Find(r.address + bytes - 1)) return "a report at an unmapped GPU address"; // (read, one that is still to come there would be waited for)
     const u64 id = next_id_++;
-    waiting_[id] = {&as, r.address, bytes};
+    waiting_[id] = {&as, r.address, bytes, false, 0, r.report == kSamples || r.report == kSamples64};
     if (on_waiting) on_waiting();
     dev_.DeferResult([this, id, r] {
         auto it = waiting_.find(id);
@@ -77,6 +77,15 @@ std::string Counters::Report(const ReportCall& r, AddressSpace& as) {
     return {};
 }
 
+bool Counters::OnlySamples(const AddressSpace& as, u64 lo, u64 hi) const {
+    bool any = false;
+    for (const auto& [id, w] : waiting_) {
+        if (w.as != &as || w.address >= hi || lo >= w.address + w.bytes) continue;
+        if (!w.samples) return false;
+        any = true;
+    }
+    return any;
+}
 bool Counters::ToCome(const AddressSpace& as, u64 address, u32 bytes, u64& value) const {
     for (auto it = waiting_.rbegin(); it != waiting_.rend(); ++it) {
         const Waiting& w = it->second;

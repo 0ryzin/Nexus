@@ -2706,6 +2706,16 @@ bool VulkanRenderer::Blit(const BlitCall& b, AddressSpace& as, std::string& why)
 // Programs on the graphics card make the counts of later draws and launches, and the game copies them to where these look for them. Copied
 // by the processor, each of these copies would wait for all the work before it. The place is one of a program's writes from here on.
 // The same where one side is in several pieces of memory: as many copies, if the card has something in hand there at all.
+bool VulkanRenderer::CountedBefore(AddressSpace& as, u64 address, void* out) {
+    if (compared_.size() > 4096) compared_.clear();
+    const auto [it, fresh] = compared_.try_emplace(address, 0);
+    if (fresh || !dev_.busy() || !counters_.OnlySamples(as, address, address + 24) || InTheWay(as, address, 24, Kind::Read)) return false; // (the first time: waited for)
+    const bool was = std::exchange(signalling_, true); // (nothing is waited for)
+    const bool ok = as.Read(address, out, 24);
+    signalling_ = was;
+    ++it->second;
+    return ok;
+}
 bool VulkanRenderer::CopyPieces(u64 from, u64 to, u64 size, AddressSpace& as) {
     const auto in = as.Places(from, size), out = as.Places(to, size);
     const auto all = [size](const std::vector<AddressSpace::Place>& v) { u64 n = 0; for (const auto& p : v) n += p.hi - p.lo; return n == size; };
