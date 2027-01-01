@@ -6,6 +6,8 @@ NEXUS is in preview. **0.9.13** is the latest delivered private test build; **0.
 
 ## Unreleased (after the 0.9.14 packages)
 
+- **Test build 35** (none of it tried with a game yet): *Ocarina of Time*: the game's own picture is shown where a wrong one covered its world; its textures are kept in a smaller form that the graphics card makes itself, so that they are not unpacked again in every picture;
+  many waits for the graphics card are gone, in the menu as well. *Final Fantasy Resonance*: more copies and launches stay on the graphics card. The home screen asks again for a game's logo that did not load.
 - **Test build 34** (none of it tried with a game yet): *Final Fantasy Resonance*: the likely cause of the magenta blocks, a mistake of build 33, and two older ones like it; fewer stops for the graphics card in each picture.
   *Ocarina of Time*: the graphics card's view of the game's memory is no longer thrown away and made again within each picture when the PC is short of memory (2 to 5 seconds a picture in build 33, and perhaps the black screen); more of its shaders are translated;
   films leave pictures out instead of falling behind; with a frame-rate mod in the game's file, the refresh rate chosen in the app (30 to 240) now reaches NEXUS's own engine.

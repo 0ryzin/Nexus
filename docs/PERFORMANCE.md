@@ -725,6 +725,14 @@ which tables of memory 7.9 s and pipelines 6.6 s; RAM at most 7.9 GB.
 
 Changed for test build 30, measured in the sandbox only: 98,600 instructions a draw with 16 textures on the graphics thread before the last changes (`gpu_bench`, frames 4 to 9). What the changes are worth in a game is not known yet.
 
+### What test build 34's logs say (RTX 4060)
+
+*Ocarina of Time*: the menu 27 to 78 pictures a second, 100 at the loading screen; the world about 450 ms a picture of 1,184 draws: 104 ms of the graphics card (most of it copies), 337 textures read again (181 MiB), 41 waits (60 ms), 40 % of the graphics thread in `DecodeAstc`.
+Film: 1,028 pictures at 6.7 ms, 495 left out, 1,021 late (the game handed the data over late: 1.4 pictures ahead). RAM 9,135 MiB at most, VRAM 5,244 MiB at most. *Final Fantasy Resonance*: 21.3 on average over 103 s; the 215 pictures with 600 draws or more: 64.2 ms each, 1,189 draws, 6.9 waits (5.5 ms);
+the graphics thread without work for a fifth of them, the game's cores asleep for about 40 %. Graphics card 8 to 12 ms a picture.
+
+Changed for test build 35, not measured with a game: see "What test build 34 showed". The log tells now how long the graphics thread had nothing to do in each slow picture.
+
 ### What test build 33's logs say (RTX 4060)
 
 *Final Fantasy Resonance*: about 25 to 27 pictures a second in the world by the user's eye; a picture of 1,122 draws and launches took 75.7 ms, 34 us of the graphics thread each, which was at work only about half of the time; the game's own cores about 30 ms a picture.

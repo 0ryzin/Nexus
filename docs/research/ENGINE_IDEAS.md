@@ -113,3 +113,8 @@ Fritchii's own releases page could not be opened from here; what is said of it c
 - F2IP's bit 74 is `.NTZ`, and the conversion is the same with it (a comment in the tests of Lichii's lowering). ATOMS.POPC.INC (operation 0xF8C) adds one for each thread and returns nothing when its target is RZ (a comment in Lichii's lowering).
 - Launches whose size is in memory: the order in which deko3d writes a launch descriptor's fields.
 - A film's picture may be left out without harm when its `refresh_frame_flags` is 0 (the AV1 specification, 7.20).
+
+## Facts used for test build 35 (1 Jan 2027; no code)
+
+- BC7's modes 5 and 6, BC4 and BC5, and ASTC: the Khronos Data Format Specification. That a desktop card should get ASTC in a block format of its own rather than unpacked is what yuzu and its descendants offer as a setting; the programs here are NEXUS's own.
+- Ocarina of Time's network reads the picture before tone mapping through an E5B9G9R9 header; the finished one is the B10G11R11 target of that size that was drawn last (docs/research/LICHII.md).
