@@ -673,6 +673,42 @@ int main() {
         CHECK(r.R32(kBuf) == 0xC0DE, "a network's stand-in: its semaphore %x", r.R32(kBuf));
         CHECK(told.size() == 1 && told[0].find(round < 2 ? "as it was drawn" : "what goes into it") != std::string::npos, "a network's stand-in is told: %zu, %s", told.size(), told.empty() ? "" : told[0].c_str());
     }
+    { // 4b: the same where the last pass has blocks of another size than the picture, and names what goes in only as a texture (Ocarina of Time's
+      // update): what goes in is shown, and no film
+        Rig r(&renderer);
+        std::vector<std::string> told;
+        r.gpu.on_unknown = [&](const std::string& t) { told.push_back(t); };
+        const u64 input = kTarget + 0x8000;
+        std::vector<u32> white(kW * kH, 0x3C0u | 0x3C0u << 11 | 0x1E0u << 22), none(kW * kH * 4); // (1, 1, 1)
+        r.Put(input, white.data(), white.size() * 4);
+        r.Put(kTexture, none.data(), none.size() * 4);
+        r.Put(kTicPool + 5 * 32, tic_tsc::BlockLinear(0x20, 7, input, kW, kH, 1, 1).w, 32);
+        r.Put(kTicPool + 6 * 32, tic_tsc::BlockLinear(0x21, 7, kTexture, kW * 2, kH * 2, 1, 1).w, 32);
+        r.Put(kTscPool + 2 * 32, tic_tsc::Sampler(1, 1, 1).w, 32);
+        r.Inc(1, 0x1574, {u32(kTicPool >> 32), u32(kTicPool), 16});
+        r.Inc(1, 0x155C, {u32(kTscPool >> 32), u32(kTscPool), 7});
+        a::Asm cs;
+        cs << a::Mov(0, a::imm(0)) << a::Mov(1, a::imm(0)) << a::Mov(4, a::imm(0)) << a::Mov(6, a::cb(0, 0x10)) << Uldc(6, 0, 0x14, false)
+           << a::Raw(0xF60).F(16, 8, 4).F(24, 8, 0).F(32, 8, 1).F(40, 6, 6).F(61, 3, 1).F(64, 8, 7).F(72, 4, 0x1).F(81, 3, 7)
+           << a::Raw(0x83B) << a::Raw(0x99E).F(24, 8, 0).F(32, 8, 4).F(61, 3, 3).F(64, 8, 6).F(73, 3, 4) << a::Exit();
+        r.Program(kPrograms + 0x2000, nullptr, cs);
+        const u32 handles[2] = {6, 5u | 2u << 20};
+        r.Put(kCbuf + 0x200 + 0x10, handles, sizeof handles);
+        u32 q[64] = {};
+        const auto set = [&](u32 hi, u32 lo, u64 v) { for (u32 k = lo; k <= hi; ++k) if (v >> (k - lo) & 1) q[k / 32] |= 1u << (k % 32); };
+        set(583, 580, 3); set(1567, 1536, u32(kPrograms + 0x2000)); set(1584, 1568, (kPrograms + 0x2000) >> 32);
+        set(415, 384, 3); set(431, 416, 3); set(463, 448, 1); set(607, 592, 32); set(623, 608, 8); set(639, 624, 1);
+        set(640, 640, 1); set(1055, 1024, u32(kCbuf + 0x200)); set(1072, 1056, (kCbuf + 0x200) >> 32); set(1087, 1075, 0x10);
+        r.Put(kQmd, q, 256);
+        r.Inc(1, 0x2B4, {u32(kQmd >> 8)}); r.Inc(1, 0x2BC, {3});
+        CHECK(r.Submit(gap), "a network with blocks of its own: %s", gap.c_str());
+        std::vector<u32> px(kW * kH * 4);
+        r.Get(kTexture, px.data(), px.size() * 4);
+        int bad = 0;
+        for (const u32 v : px) bad += v != white[0];
+        CHECK(!bad, "a network with blocks of its own: %d texels are not what went in (%08x)", bad, px[5]);
+        CHECK(!told.empty() && told.back().find("smooths its picture") != std::string::npos, "a network with blocks of its own is told: %s", told.empty() ? "" : told.back().c_str());
+    }
     for (const bool large : {false, true}) { // 4b: a film that such a network makes larger: a program writes the picture, the network's last pass (it cannot run) would write
       // one of twice the size: that gets the picture, stretched. The launches' own images say which is which.
         Rig r(&renderer);
