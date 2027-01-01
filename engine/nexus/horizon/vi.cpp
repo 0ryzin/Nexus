@@ -144,6 +144,12 @@ struct ViState {
         if (refresh_started) return;
         refresh_started = true;
         k.AddHostTimer(kRefreshTicks * 100 / std::clamp(cfg ? cfg->speed_percent : 100u, 10u, 1000u), [this] { Refresh(); });
+        if (gpu->threaded()) k.AddHostTimer(19'200, [this] { ShowLate(); }); // each ms
+    }
+    // A picture that comes after the refresh it was meant for is shown as soon as it is done, and not at the next refresh: a game that
+    // needs 35 ms for a picture meant to stay for 33 would have 20 a second instead of 28. One that is early waits for its refresh.
+    void ShowLate() {
+        for (const auto& [id, l] : layers) if (!l.queued.empty() && frames >= l.hold_until) { ShowDue(false); return; }
     }
     void Release(Layer& l, int slot) {
         Slot& s = l.slots[slot];
@@ -170,6 +176,11 @@ struct ViState {
             std::string gap;
             if (!gpu->Run(gap)) pending_gap = gap;
         }
+        ShowDue(idle);
+        kernel->SignalEvent(*vsync);
+    }
+    // The next picture of each layer, where the one before has stayed long enough and the work for it is done.
+    void ShowDue(bool idle) {
         for (auto& [id, l] : layers) {
             if (l.queued.empty() || frames < l.hold_until) continue;
             const int next = l.queued.front();
@@ -191,7 +202,6 @@ struct ViState {
             Present(l, s);
         next_layer:;
         }
-        kernel->SignalEvent(*vsync);
     }
     void Present(const Layer& l, const Slot& s) {
         if (!cfg || !cfg->present) return;

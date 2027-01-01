@@ -26,6 +26,7 @@ int nx_event_signaled(u32 handle);
 void nx_event_clear(u32 handle);
 void nx_advance_ms(u64 ms);
 u64 nx_frame_count(void);
+int nx_gpu_thread(void);
 u32 nx_frame_format(u64 index);
 int nx_frame(u64 i, u64* layer, u32* w, u32* h, u32* layout, u32* pitch, u8* first, size_t n);
 u32 nx_nv_buffer(u32 size, u64 addr); // test_nv.c
@@ -260,6 +261,19 @@ static void Queue(s32 binder_id, Handle vsync) {
     nx_advance_ms(17);
     CHECK(nx_frame_count() == f0 + 4, "two refreshes later: the next one");
     nx_advance_ms(34);
+    if (nx_gpu_thread()) { // a picture that comes after its refresh does not wait for the next one
+        nx_advance_ms(3);
+        TURN(0, "late");
+        nx_advance_ms(2);
+        CHECK(nx_frame_count() == f0 + 5, "a late picture is shown as soon as it is there");
+        TURN(1, "after a late one");
+        nx_advance_ms(2);
+        CHECK(nx_frame_count() == f0 + 5, "and stays for its time");
+        nx_advance_ms(34);
+        CHECK(nx_frame_count() == f0 + 6, "then the next one");
+        nx_advance_ms(34);
+    }
+    const u64 f2 = nx_frame_count();
     // pictures that need not be shown: a newer one takes the place of the one that waits
     qin.swapInterval = 0;
     qin.unk = 1;
@@ -271,7 +285,7 @@ static void Queue(s32 binder_id, Handle vsync) {
     CHECK(bqDequeueBuffer(&b, true, W, H, PIXEL_FORMAT_RGBA_8888, gb[0].usage, &slot, &fence) == 0 && slot == 0, "and is free");
     CHECK(bqDetachBuffer(&b, slot) == 0 && bqDetachBuffer(&b, slot) == BINDER_ERR(BadValue), "DETACH_BUFFER, once");
     nx_advance_ms(17);
-    CHECK(nx_frame_count() == f0 + 5, "one new picture");
+    CHECK(nx_frame_count() == f2 + 1, "one new picture");
     qin.swapInterval = 1;
     qin.unk = 0;
     CHECK(bqDisconnect(&b, NATIVE_WINDOW_API_CPU) == 0, "DISCONNECT");

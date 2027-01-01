@@ -375,6 +375,11 @@ private:
     }
     void Refresh(kernel::Kernel& k) {
         ++refreshes_;
+        ShowDue(k);
+    }
+    // The next picture, where the one before has stayed long enough and the work for it is done: at a refresh, or as soon as it is done when it
+    // is late (horizon/vi.cpp, ShowLate).
+    void ShowDue(kernel::Kernel& k) {
         if (frames_.empty() || refreshes_ < hold_until_ || !s_->gpu->syncpoints.FenceReached(frames_.front().fence)) return;
         const Frame f = frames_.front();
         frames_.pop_front();
@@ -422,6 +427,7 @@ private:
             for (u32 i = 0; i < kSlots; ++i) if (vsync_[i]) k->SignalEvent(*events_[i]);
             Refresh(*k);
         });
+        if (s_->gpu->threaded()) kernel.AddHostTimer(19'200, [w = weak_from_this(), this, k = &kernel] { if (const auto alive = w.lock()) ShowDue(*k); }); // each ms
     }
     static constexpr u32 kRgb10A2 = 0x2B, kRgba16F = 0x16; // (HAL_PIXEL_FORMAT_RGBA_1010102, _RGBA_FP16)
     std::deque<Frame> frames_;
