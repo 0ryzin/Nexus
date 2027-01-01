@@ -1611,7 +1611,17 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         }
         if (indirect) {
             if (cuts) return needed("a cut index");
-            if (d.index_limit < d.index_address || !ReadDirectly(as, d.index_address, Mapped(as, d.index_address, d.index_limit), kept_index_buffer, kept_index_offset)) return needed("its indices are not in one piece for the card");
+            const u64 n = d.index_limit < d.index_address ? 0 : Mapped(as, d.index_address, d.index_limit) / d.index_size * d.index_size;
+            if (!n) return needed("its indices are nowhere");
+            if (!ReadDirectly(as, d.index_address, n, kept_index_buffer, kept_index_offset)) { // in several pieces of memory: a copy of all of them
+                if (n > (u64{48} << 20)) return needed("its indices are not in one piece for the card, and too many");
+                if (const StreamCache::Indices* const k = streams_.Find(as, d.index_address, n, d.index_size, restart)) { kept_index_buffer = k->buffer.buffer; kept_index_offset = k->buffer.offset; }
+                else {
+                    indices.resize(n);
+                    if (!as.ReadZeros(d.index_address, indices.data(), n)) notices.push_back("indices in unmapped GPU memory are read as zeros");
+                    streams_.Keep(as, d.index_address, n, d.index_size, restart, indices, 0, 0);
+                }
+            }
             if (kept_index_offset % d.index_size) return needed("where its indices begin");
         } else if (d.inline_indices) { // DRAW_INLINE_INDEX*: the indices came in the pushbuffer
             if (d.index_size != 4 || d.inline_indices->size() != d.vertex_count) return "renderer: inline index count";
@@ -2538,7 +2548,9 @@ bool VulkanRenderer::MoveInPieces(const RectCopy& r, u64 from_lo, u64 from_hi, u
         for (const auto& p : v) if ((surfaces_.any_dirty() && !surfaces_.DirtyOver(p).empty()) || (batch_in_place_ && dev_.busy() && uses_.Over(p, read, done))) return true;
         return false;
     };
-    if (!busy(in, true) && !busy(out, false)) return no("nothing to wait for");
+    const bool source = busy(in, true);
+    if (!source && !busy(out, false)) return no("nothing to wait for");
+    if (!source && !r.dst.pitch && !r.dst.x && !r.dst.y && r.row_bytes == r.dst.bl.width_bytes && r.rows == r.dst.bl.height && r.dst.bl.depth <= 1 && surfaces_.Under(as, r.dst.address, r.row_bytes, r.rows)) return no("over a whole picture");
     for (const auto* v : {&in, &out}) for (const auto& p : *v) if (surfaces_.any_dirty() && !surfaces_.FlushPlace(p, &as).empty()) return no("what was drawn there does not come back");
     dev_.BeginOperation();
     view_.BeginOperation();

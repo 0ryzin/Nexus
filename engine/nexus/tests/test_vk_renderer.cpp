@@ -2100,8 +2100,9 @@ int main(int argc, char** argv) {
                 const bool by_instance = !indexed; // (the array's points are placed by their instance)
                 if (by_instance) { r.Inc(0x1880, {1}); r.Inc(0x1C0C, {1}); }
                 const u32 idx[8] = {7, 7, 7, 2, 0, 1, 7, 7};
-                r.Put(kIndices, idx, sizeof idx);
-                r.Inc(0x17C8, {u32(kIndices >> 32), u32(kIndices), u32((kIndices + 31) >> 32), u32(kIndices + 31), 2, 0});
+                const u64 at_idx = Rig::Swapped() ? kGpu + 0x50FF0 : kIndices; // (then in two pieces of memory)
+                r.Put(at_idx, idx, sizeof idx);
+                r.Inc(0x17C8, {u32(at_idx >> 32), u32(at_idx), u32((at_idx + 31) >> 32), u32(at_idx + 31), 2, 0});
                 r.Inc(0x2380, {0x100, u32(kDrawCb >> 32), u32(kDrawCb)});
                 r.Inc(0x2410 + 0 * 32, {1u | (0u << 4)});
                 r.Inc(0x114, {0});
@@ -2143,8 +2144,8 @@ int main(int argc, char** argv) {
                 }
                 if (!card) CHECK(r.Submit(gap), "counts in the commands: %s", gap.c_str());
                 const u64 waited = renderer.waits().read - waits;
-                if (card && dev->caps().indirect && dev->caps().host_import && dev->caps().direct_images && !Rig::Swapped()) {
-                    CHECK(renderer.counts_on_card == taken + 1, "counts on the card: read here");
+                if (card && dev->caps().indirect && dev->caps().host_import && dev->caps().direct_images) {
+                    CHECK(renderer.counts_on_card == taken + 1, "counts on the card: read here (%s)", renderer.why_counts);
                     CHECK(!waited, "counts on the card: %llu waits", (unsigned long long)waited);
                 }
                 seen[card].resize(kW * kH);
