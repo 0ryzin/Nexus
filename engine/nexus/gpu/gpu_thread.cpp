@@ -4,7 +4,10 @@
 
 #include <algorithm>
 
+#include <optional>
+
 #include "common/named_thread.h"
+#include "common/work.h"
 
 namespace nexus::gpu {
 
@@ -151,6 +154,8 @@ void Gpu::Work() {
     bool pending = false; // signals that wait for the device
     for (;;) {
         const auto ready = [this] { return stop_ || ((!queue_.empty() || again_) && !interrupt_.load()); };
+        std::optional<Work::Timer> idle;
+        if (!ready()) idle.emplace(Work::Idle);
         if (pending && !ready()) { // nothing else to do: wait for it, a little at a time (a core may want its pages)
             l.unlock();
             Lock().Take();
@@ -165,6 +170,7 @@ void Gpu::Work() {
             if (interrupt_.load()) continue;
             if (idle_) { idle_ = false; if (busy_) busy_(true); }
         }
+        idle.reset();
         if (stop_) return;
         again_ = false;
         Queued q;

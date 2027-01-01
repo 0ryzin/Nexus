@@ -25,12 +25,13 @@ struct Work {
         Maps,         // changes of memory mappings
         Films,        // pictures of films decoded
         Code,         // pieces of the game's code looked up or translated for the first time by a core
+        Idle,         // the graphics thread had nothing to do
         kKinds
     };
     struct One { u64 times = 0, ns = 0, bytes = 0; };
     using All = std::array<One, kKinds>;
     static const char* Name(unsigned k) {
-        static constexpr const char* kNames[kKinds] = {"waits for the cores", "tables of memory", "textures read", "programs", "pipelines", "waits for the graphics card", "files", "targets written back", "buffers copied to the card", "mappings changed", "film pictures decoded", "game code translated"};
+        static constexpr const char* kNames[kKinds] = {"waits for the cores", "tables of memory", "textures read", "programs", "pipelines", "waits for the graphics card", "files", "targets written back", "buffers copied to the card", "mappings changed", "film pictures decoded", "game code translated", "the graphics thread without work"};
         return kNames[k];
     }
     static void Did(Kind k, u64 ns, u64 bytes = 0) {

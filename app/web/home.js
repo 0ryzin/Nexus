@@ -140,6 +140,20 @@ function homeDockOrder(items) {
   return out.filter(it => !p.dockHidden.includes(it.id) || it.id === 'settings');
 }
 
+// A picture that does not come (NEXUS is still starting, or the disk is busy) is asked for again: it stayed away until NEXUS was started anew.
+function homePicture(img, src) {
+  if (img._want === src && !img._failed) return;
+  img._want = src; img._failed = false;
+  let tries = 0;
+  img.onerror = () => {
+    img._failed = true;
+    if (++tries > 6) return;
+    setTimeout(() => { if (img._want === src) img.src = `${src}&again=${tries}`; }, 400 * tries);
+  };
+  img.onload = () => { img._failed = false; };
+  img.src = src;
+}
+
 // the panel of the selected game (Cards, Grid) and its picture behind (Cards)
 function homeDetails(g, folder) {
   const p = homePrefs();
@@ -155,7 +169,7 @@ function homeDetails(g, folder) {
       bg.style.backgroundImage = src ? `url("${src}")` : '';
     }
     const logo = $('#home-logo');
-    logo.hidden = !g.logoRev; if (g.logoRev) logo.src = `/art/${g.key}?src=logo&v=${g.logoRev}`;
+    logo.hidden = !g.logoRev; if (g.logoRev) homePicture(logo, `/art/${g.key}?src=logo&v=${g.logoRev}`);
     bg.hidden = !src;
   } else { bg.hidden = true; $('#home-logo').hidden = true; bg._src = ''; }
   if (!show) return;
