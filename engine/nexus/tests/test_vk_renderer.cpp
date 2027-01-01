@@ -2562,7 +2562,7 @@ int main(int argc, char** argv) {
         sa.Exit();
         const auto fetch_prog = fa.Finish(), shadow_prog = sa.Finish();
         constexpr u64 kQmd = kGpu + 0xF9000, kOut = kGpu + 0xC8000;
-        auto launch = [&](Rig& r, const std::vector<u64>& words, const tic_tsc::Words& tic, const tic_tsc::Words& tsc, u32 bx, u32 by, u64 to = kOut, bool wait = true) {
+        auto launch = [&](Rig& r, const std::vector<u64>& words, const tic_tsc::Words& tic, const tic_tsc::Words& tsc, u32 bx, u32 by, u64 to = kGpu + 0xC8000, bool wait = true) {
             const u64 slot = wait ? 0 : 1, kCb = kCbuf + slot * 0x400, kDesc = kQmd + slot * 0x200; // (one that does not wait: in places of its own)
             r.Put(kRegion + 0x800 + slot * 0x800, words.data(), words.size() * 8);
             const u64 ptr = to;
