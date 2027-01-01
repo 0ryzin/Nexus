@@ -2431,7 +2431,8 @@ bool VulkanRenderer::MoveRect(const RectCopy& r, AddressSpace& as, std::string& 
     // (all of a picture from the game's memory: what was drawn there need not come back, see Overwritten)
     if (!source && drawn && !r.dst.pitch && !r.dst.x && !r.dst.y && r.row_bytes == r.dst.bl.width_bytes && r.rows == r.dst.bl.height && r.dst.bl.depth <= 1) return false;
     // A few words at a time (constants): not without end, each parts the card's work before it from that after it; then one wait frees them all.
-    if (r.data && u64{r.row_bytes} * r.rows <= 4096 && ++small_moves_ > 64) return false;
+    // (Where a picture was drawn, the processor's way would bring all of that back first.)
+    if (r.data && !drawn && u64{r.row_bytes} * r.rows <= 4096 && ++small_moves_ > 64) return false;
     if (!mover_.Ready()) return false;
     dev_.BeginOperation();
     view_.BeginOperation();
@@ -2747,9 +2748,11 @@ bool VulkanRenderer::CopyBytes(u64 from, u64 to, u64 size, AddressSpace& as) {
     if (in.Overlaps(out)) return false;
     const CachedSurface* newest = surfaces_.NewestMirror(as, from, size);
     if (!newest) {
-        if (!batch_in_place_ || !dev_.busy()) return false;
+        // (a picture that was drawn where this goes: the card brings it to memory first, and then only what is beside the copy counts)
+        const bool drawn = surfaces_.any_dirty() && (!surfaces_.DirtyOver(out).empty() || !surfaces_.DirtyOver(in).empty());
+        if (!drawn && (!batch_in_place_ || !dev_.busy())) return false;
         const u64 done = dev_.completed();
-        if (!uses_.Over(in, true, done) && !uses_.Over(out, false, done)) return false; // (nothing to wait for)
+        if (!drawn && !uses_.Over(in, true, done) && !uses_.Over(out, false, done)) return false; // (nothing to wait for)
         if (surfaces_.any_dirty() && !surfaces_.FlushPlace(in, &as).empty()) return false;
     }
     if (surfaces_.any_dirty() && !surfaces_.FlushPlace(out, &as).empty()) return false;
