@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <chrono>
 #include <deque>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -139,6 +140,7 @@ private:
     PerfLog perf_;
     u64 scene_from_ = 0; // the frame after which one is described
     u32 scenes_ = 0;
+    struct Sheets { u32 made = 0, heavy = 0, strange = 0, looks = 0; bool now = false; clock::time_point last{}; std::vector<std::future<void>> written; } sheets_; // pictures of a frame's passes
     // A picture that turns black in the middle of a game is told; the first times that it does although much is drawn, it is described.
     struct Dark { u64 looked = 0, draws = 0, frames = 0; u32 bright = 0, dark = 0, told = 0; bool is = false, seen = false; std::string why; clock::time_point since{}; } dark_;
     std::atomic<u64> perf_draws_{0};

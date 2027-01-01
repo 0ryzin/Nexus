@@ -252,6 +252,8 @@ void Presenter::LookBack() {
     int most = 0;
     for (u32 k = 0; k < kAcross * kDown * 4; ++k) if (k % 4 != 3) most = std::max<int>(most, p[k]);
     brightest_ = most;
+    strange_ = 0;
+    for (u32 k = 0; k < kAcross * kDown; ++k) strange_ += std::min(p[k * 4], p[k * 4 + 2]) > p[k * 4 + 1] + 90;
     looked_at_ = pixels_frame_;
     pixels_batch_ = 0;
 }

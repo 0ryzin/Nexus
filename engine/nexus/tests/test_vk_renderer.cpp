@@ -4,6 +4,7 @@
 // test reads the guest memory back and compares the pixels with what the draw must produce.
 // Exits 77 (skipped) where there is no Vulkan device. In CI this runs on lavapipe, a software
 // rasteriser: a pass there says nothing about GPU hardware.
+#include <fstream>
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -3454,6 +3455,27 @@ int main(int argc, char** argv) {
             for (const auto& s : said) all += s + "\n";
             CHECK(said.size() == 2 && all.find("2x clear") != std::string::npos && all.find("0 (0..0), 0.2 (0.2..0.2), 1 (1..1), 0.50") != std::string::npos && all.find("0.25 (0.25..0.25)") != std::string::npos &&
                   all.find("launch 0x") != std::string::npos && all.find("64x32") != std::string::npos, "a frame described:\n%s", all.c_str());
+        }
+        { // the same as small pictures on one sheet, and the draw that makes a target bright without green has a line of its own
+            Rig q(&renderer);
+            renderer.scene().Finish();
+            renderer.scene().StartSheet();
+            const float glare[3][4] = {{50, 0, 50, 0}, {50, 0, 50, 0}, {1, 1, 1, 0}};
+            q.Setup(glare, 1.0f);
+            q.Target(0xCA, false, kW);
+            q.ClearValues(0.5f, 0.5f, 0.5f, 1, 0.5f, 0);
+            q.Inc(0x10F8, {0});
+            q.Inc(0x19D0, {0x3C});
+            q.Draw();
+            launch(q, tic);
+            CHECK(q.Submit(gap), "a sheet: %s", gap.c_str());
+            std::string all;
+            for (const auto& s : renderer.scene().Finish()) all += s + "\n";
+            std::vector<u8> px;
+            u32 w = 0, h = 0;
+            CHECK(renderer.scene().Sheet(px, w, h) && w == 1920 && h == 90 && all.find("[0]") != std::string::npos && all.find("without green: 0 -> ") != std::string::npos, "a sheet (%u x %u):\n%s", w, h, all.c_str());
+            if (px.size() > 4 * 1920) CHECK(px[(80 * 1920 + 80) * 4] > 200 && px[(80 * 1920 + 80) * 4 + 1] < 200, "a sheet: its first picture is %u %u %u", px[(80 * 1920 + 80) * 4], px[(80 * 1920 + 80) * 4 + 1], px[(80 * 1920 + 80) * 4 + 2]);
+            if (const char* to = std::getenv("NEXUS_TEST_SHEET")) { std::ofstream(to, std::ios::binary).write(reinterpret_cast<const char*>(px.data()), static_cast<std::streamsize>(px.size())); std::printf("%s\n", all.c_str()); }
         }
         { // a copy over all of a picture that was drawn: the drawing need not come back first, and what is drawn next goes over the copy
             Rig q(&renderer);

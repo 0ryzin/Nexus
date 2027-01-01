@@ -62,6 +62,7 @@ public:
     // How bright the pictures are that are shown, as far as it is known (of every eighth one, a moment later): the brightest colour of
     // any of 144 pixels spread over it, 0 to 255; -1 before the first. A game that turns black is noticed by it.
     int brightest() const { return brightest_; }
+    int strange() const { return strange_; } // of those 144, the ones that are bright without any green: a picture gone wrong
     u64 looked_at() const { return looked_at_; } // which one that was (counted from 1)
     const std::string& filter_problem() const { return filter_problem_; } // why frames are scaled plainly after all
 
@@ -96,7 +97,7 @@ private:
     void LookBack();
     Device::Buffer pixels_{};
     u64 pixels_batch_ = 0, pixels_frame_ = 0, looked_at_ = 0; // pixels_batch_: 0 while nothing is on its way
-    int brightest_ = -1;
+    int brightest_ = -1, strange_ = 0;
     bool stale_ = false;
     Options options_;
     VkPresentModeKHR mode_ = VK_PRESENT_MODE_FIFO_KHR;

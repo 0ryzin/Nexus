@@ -243,6 +243,7 @@ private:
     std::set<u64> explained_; // draws whose constants the report has
     void LogTable(const DrawCall& d, const SurfaceSet& surf, const TextureSet& textures, AddressSpace& as);
     void LogDispatch(const ComputeCall& c, const std::vector<u32>& images, const std::string& textures, AddressSpace& as);
+    void TileImages(const ComputeCall& c, const std::vector<u32>& images, AddressSpace& as);
     SurfaceCache surfaces_;
     MaskedClear masked_clear_;
     TextureCache textures_; // sampled textures kept between operations (gpu/vk/textures.h)

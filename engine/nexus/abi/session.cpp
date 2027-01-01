@@ -627,6 +627,18 @@ void Session::Run() {
             std::ofstream f2(P(ReportPath(".scene.txt")), (scenes_++ ? std::ios::app : std::ios::trunc) | std::ios::binary);
             f2 << "== frame " << frames_.load() << ", " << std::chrono::duration_cast<std::chrono::seconds>(now - ready_at_).count() << " s" << std::exchange(dark_.why, {}) << "\n";
             for (const std::string& s : renderer->scene().Finish()) f2 << s << "\n";
+            if (std::exchange(sheets_.now, false)) {
+                std::vector<u8> px;
+                u32 w = 0, h = 0;
+                if (renderer->scene().Sheet(px, w, h)) {
+                    const std::string to = ReportPath((".sheet" + std::to_string(sheets_.made) + ".png").c_str());
+                    sheets_.written.push_back(std::async(std::launch::async, [to, w, h, px = std::move(px)] {
+                        const std::vector<u8> png = EncodePng(px, w, h);
+                        std::ofstream(P(to), std::ios::trunc | std::ios::binary).write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
+                    }));
+                    trail_.Add("a frame's passes as small pictures: sheet " + std::to_string(sheets_.made));
+                }
+            }
         } else if (static constexpr int kAt[] = {15, 30, 45, 60, 75, 90, 105, 120, 140, 160, 200, 260}; req_.describe && !scene_from_ && scenes_ < 12 && now - ready_at_ > std::chrono::seconds(kAt[scenes_])) {
             scene_from_ = frames_;
             renderer->scene().Start();
@@ -639,6 +651,20 @@ void Session::Run() {
             const u64 drawn = renderer->draws(), a_frame = frames_ > dark_.frames ? (drawn - dark_.draws) / (frames_ - dark_.frames) : 0;
             dark_.draws = drawn;
             dark_.frames = frames_;
+            // What the passes of one frame left, as small pictures beside the report (on this computer only): once of a large scene, and of a
+            // picture that is bright without green, which no game's is for long. Each costs the game a moment.
+            ++sheets_.looks;
+            sheets_.heavy += a_frame >= 900;
+            sheets_.strange = a_frame >= 150 && presenter->strange() >= 12 ? sheets_.strange + 1 : 0;
+            const bool strange = sheets_.strange == 3;
+            if (!scene_from_ && !req_.describe && sheets_.made < 3 && (strange || (sheets_.heavy == 24 && !sheets_.made)) && now - sheets_.last > std::chrono::seconds(20)) {
+                sheets_.last = now;
+                ++sheets_.made;
+                sheets_.now = true;
+                dark_.why = std::string(strange ? ", a picture that is bright without green" : ", a large scene") + ", sheet " + std::to_string(sheets_.made);
+                scene_from_ = frames_;
+                renderer->scene().StartSheet();
+            }
             if (black && !dark_.is && dark_.dark == 2 && dark_.bright >= 4) { // (after 32 pictures that were not; twice in a row)
                 dark_.is = true;
                 dark_.seen = false;

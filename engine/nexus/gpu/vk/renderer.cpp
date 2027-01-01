@@ -22,6 +22,7 @@
 #include "gpu/block_linear.h"
 #include "gpu/formats.h"
 #include "gpu/gpu.h"
+#include "gpu/pixel.h"
 #include "gpu/vk/formats.h"
 #include "gpu/storage_image.h"
 #include "gpu/vk/global_memory.h"
@@ -886,6 +887,46 @@ std::string VulkanRenderer::MendTable(const DrawCall& d, const SurfaceSet& surf,
     return std::string("a table of colours did not come out of the graphics card: ") + how;
 }
 
+// Small pictures of what a launch wrote, for the sheet: read from memory.
+void VulkanRenderer::TileImages(const ComputeCall& c, const std::vector<u32>& images, AddressSpace& as) {
+    std::string line;
+    std::set<u64> seen;
+    for (size_t k = 0; k < c.shader->images.size(); ++k) {
+        const u32* const w = &images[k * shader::ir::kImageWords];
+        if (!c.shader->global_images_written.count(static_cast<u32>(k)) || k >= c.shader->iface.image_shape.size()) continue;
+        const u32 width = w[shader::ir::ImgWidth], height = w[shader::ir::ImgHeight], components = c.shader->iface.image_shape[k] & 0x7F;
+        const u64 at = u64{w[shader::ir::ImgAddrLo]} | u64{w[shader::ir::ImgAddrHi]} << 32;
+        const TextureStorage st = TextureComponents(components);
+        if (width < 64 || height < 36 || !st.bytes || st.bytes > 16 || !seen.insert(at).second) continue;
+        const BlockLinear bl{w[shader::ir::ImgStride] * 64, height, 1, w[shader::ir::ImgBlockHeight], w[shader::ir::ImgBlockDepth]};
+        std::vector<float> px(SceneLog::kAcross * SceneLog::kDown * 4, 0.0f);
+        for (u32 y = 0; y < SceneLog::kDown; ++y)
+            for (u32 x = 0; x < SceneLog::kAcross; ++x) {
+                const u32 tx = x * width / SceneLog::kAcross, ty = y * height / SceneLog::kDown;
+                u8 t[16] = {};
+                as.Read(at + (w[shader::ir::ImgSliceBytes] ? bl.Offset(tx * st.bytes, ty) : u64{ty} * w[shader::ir::ImgStride] + tx * st.bytes), t, st.bytes);
+                float* const o = &px[(y * SceneLog::kAcross + x) * 4];
+                u16 h[4];
+                u32 v;
+                std::memcpy(h, t, 8);
+                std::memcpy(&v, t, 4);
+                switch (components) { // the numbers of a texture header's formats
+                case 0x01: std::memcpy(o, t, 16); break;                                      // R32_G32_B32_A32
+                case 0x03: for (u32 n = 0; n < 4; ++n) o[n] = HalfToF32(h[n]); break;         // R16_G16_B16_A16
+                case 0x21: DecodePixel(PixelLayoutOf(0xE0), t, o); break;                     // BF10GF11RF11
+                case 0x08: DecodePixel(PixelLayoutOf(0xD5), t, o); break;                     // A8B8G8R8
+                case 0x09: DecodePixel(PixelLayoutOf(0xD1), t, o); break;                     // A2B10G10R10
+                case 0x0C: o[0] = HalfToF32(h[0]); o[1] = HalfToF32(h[1]); break;             // R16_G16
+                case 0x1B: o[0] = o[1] = o[2] = HalfToF32(h[0]); break;                       // R16
+                case 0x0F: std::memcpy(o, t, 4); o[1] = o[2] = o[0]; break;                   // R32
+                default: o[0] = o[1] = o[2] = static_cast<float>(t[0]) / 255.0f; break;
+                }
+            }
+        line += (line.empty() ? "" : ",") + scene_.Tile(px, components != 0x08 && components != 0x09);
+    }
+    if (!line.empty()) scene_.Add("    (pictures of them:" + line + ")");
+}
+
 void VulkanRenderer::LogDispatch(const ComputeCall& c, const std::vector<u32>& images, const std::string& textures, AddressSpace& as) {
     char b[200];
     std::snprintf(b, sizeof b, "launch 0x%llx (%u x %u x %u)", static_cast<unsigned long long>(c.program_address), c.grid[0], c.grid[1], c.grid[2]);
@@ -909,6 +950,7 @@ void VulkanRenderer::LogDispatch(const ComputeCall& c, const std::vector<u32>& i
         }
     }
     scene_.Other(line);
+    if (scene_.sheet()) TileImages(c, images, as);
 }
 
 bool VulkanRenderer::BeforeAccess(AddressSpace& as, u64 gpu_addr, u64 size, Kind kind) {
@@ -2029,7 +2071,7 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
 
     // ---- counters: queries around the draw ----
     // A draw that the scene's report explains: how many samples it covers on the card, besides what the processor makes of it.
-    const bool explain = scene_.on() && !feedback_on && !d.mesh && explained_.size() < (d.vertex_count <= 6 && d.instance_count <= 1 ? 120u : 60u) && explained_.insert(d.stages[1].program_address * 31 + d.stages[5].program_address).second;
+    const bool explain = scene_.on() && !scene_.sheet() && !feedback_on && !d.mesh && explained_.size() < (d.vertex_count <= 6 && d.instance_count <= 1 ? 120u : 60u) && explained_.insert(d.stages[1].program_address * 31 + d.stages[5].program_address).second;
     if (explain && !dev_.Flush(why)) return fail(why); // (what came before is counted, and not for this one)
     const u64 samples_before = counters_.samples();
     Counters::Queries queries;
@@ -2165,7 +2207,12 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
         char b[200];
         std::snprintf(b, sizeof b, "draw 0x%llx 0x%llx (%u x %u%s%s)", static_cast<unsigned long long>(d.stages[1].program_address), static_cast<unsigned long long>(d.stages[5].program_address), d.vertex_count, d.instance_count,
                       depth_test ? ", depth" : "", g.blend.empty() ? "" : ", blend");
-        scene_.Draw(b, surf.targets(), texset.Describe() + texset.Volumes(as));
+        if (!scene_.sheet()) scene_.Draw(b, surf.targets(), texset.Describe() + texset.Volumes(as));
+        else {
+            scene_.Draw(b, surf.targets(), texset.Describe());
+            for (const CachedSurface* s : surf.targets())
+                if (std::string what; scene_.Worse(*s, what)) scene_.Add(std::string("after ") + b + ": " + what + texset.Describe() + ConstantsOf(d, as) + texset.Contents(as));
+        }
     }
     LogTable(d, surf, texset, as);
     std::string told;
