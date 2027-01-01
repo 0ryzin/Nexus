@@ -725,6 +725,15 @@ which tables of memory 7.9 s and pipelines 6.6 s; RAM at most 7.9 GB.
 
 Changed for test build 30, measured in the sandbox only: 98,600 instructions a draw with 16 textures on the graphics thread before the last changes (`gpu_bench`, frames 4 to 9). What the changes are worth in a game is not known yet.
 
+### What test build 35's logs say (RTX 4060)
+
+*Ocarina of Time*, its 108 pictures with 600 draws and launches or more: 1,484 on average, 438 ms. The graphics thread: the stretch of the picture to 1920x1080 by the processor 28 %, textures made 19 % (12 in each picture, depths above all), drawing 21 %, launches 18 %, waits for the
+card 59 ms, write-backs 36 ms (30 MiB), 64 MiB of buffers copied. The card itself was busy for 83 ms of each. *Final Fantasy Resonance*, 1,419 such pictures: 1,203 draws and launches, 62.7 ms (the median of all pictures is 49.8 ms, three refreshes of 60 a second); the graphics thread had nothing
+to do for 13.1 ms and waited 5.2 ms. Its translated code came to 493 MiB, and then all of it was dropped. Ocarina of Time read 2,372 MiB in 166 s with 8.2 ms for each read of the disk.
+
+Changed for test build 36, measured here only, never with a game: a draw with 16 textures needs **62,900 instructions** of the graphics thread (`gpu_bench`, frames 20 to 26; **106,800 before**) in one count and 69,700 in a later one; the difference is in this computer's C library (`malloc`), which NEXUS does not use for small objects on Windows. A launch: 31,000. A 1080p film's picture needs 7 % fewer
+instructions (`p2`, 120 pictures: 12.94 to 12.00 thousand million); with one thread NEXUS's AV1 decoder takes 1.3 to 1.7 times as long as libdav1d on this computer (which has AVX-512, and libdav1d uses it), with several 1.2 to 1.5 times.
+
 ### What test build 34's logs say (RTX 4060)
 
 *Ocarina of Time*: the menu 27 to 78 pictures a second, 100 at the loading screen; the world about 450 ms a picture of 1,184 draws: 104 ms of the graphics card (most of it copies), 337 textures read again (181 MiB), 41 waits (60 ms), 40 % of the graphics thread in `DecodeAstc`.

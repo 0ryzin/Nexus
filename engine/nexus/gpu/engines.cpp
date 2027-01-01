@@ -1137,7 +1137,11 @@ private:
             written = st.shader->generic_outputs;
         }
         if (!d.stages[1].enabled) return c.Gap("draw without a vertex program");
-        if (!c.gpu.renderer) return c.Gap("draw: shaders compiled, but no renderer is attached yet (GPU step E)");
+        if (!c.gpu.renderer) {
+            std::string programs;
+            for (u32 j = 0; j < 6; ++j) if (d.stages[j].enabled) programs += std::string(programs.empty() ? "" : ", ") + kSlot[j] + " " + Hex(d.stages[j].program_address);
+            return c.Gap("draw: shaders compiled (" + programs + "), but no renderer is attached yet (GPU step E)");
+        }
         std::string e = c.gpu.renderer->Draw(d, c.as);
         if (d.indirect && e == Renderer::kNotIndirect) { counts_refused_ = true; c.gpu.renderer->notices.clear(); return Exec::Done; }
         if (e = Told(c.gpu, std::move(e)); !e.empty()) return c.Gap("draw: " + e);

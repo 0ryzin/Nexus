@@ -6,6 +6,9 @@ NEXUS is in preview. **0.9.13** is the latest delivered private test build; **0.
 
 ## Unreleased (after the 0.9.14 packages)
 
+- **Test build 36** (none of it tried with a game yet): *Ocarina of Time*: the world's coloured contours were the game's table of movements, shown in place of its picture: the picture is shown now; the box behind the logo is gone; the title film no longer waits behind the menu's drawing.
+  *Final Fantasy Resonance*: a graphics command that was left out is carried out (perhaps the magenta light); translated code is no longer all dropped in the middle of play. Both: 35 to 40 % less work for each draw (counted in a test), many stops for the graphics card gone, and a picture that is late is shown at once
+  instead of at the screen's next refresh. NEXUS's AV1 decoder needs 7 % less work.
 - **Test build 35** (none of it tried with a game yet): *Ocarina of Time*: the game's own picture is shown where a wrong one covered its world; its textures are kept in a smaller form that the graphics card makes itself, so that they are not unpacked again in every picture;
   many waits for the graphics card are gone, in the menu as well. *Final Fantasy Resonance*: more copies and launches stay on the graphics card. The home screen asks again for a game's logo that did not load.
 - **Test build 34** (none of it tried with a game yet): *Final Fantasy Resonance*: the likely cause of the magenta blocks, a mistake of build 33, and two older ones like it; fewer stops for the graphics card in each picture.
