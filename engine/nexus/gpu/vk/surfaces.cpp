@@ -1006,7 +1006,7 @@ std::string SurfaceCache::WriteBack(const std::vector<CachedSurface*>& list) {
             Clean(s);
             Stamp(*s->as, s->address, s->bytes, s->stamp);
             if (concurrent) s->known = false; // (a core can have written there before the stamp)
-            ++stats_.write_backs;
+            ++stats_.write_backs, ++stats_.through_host;
             continue;
         }
         if (s->shadow.empty()) ReadGuest(*s->as, *s, s->shadow); // (the device moved it before: the padding is only there)
@@ -1020,7 +1020,7 @@ std::string SurfaceCache::WriteBack(const std::vector<CachedSurface*>& list) {
             std::vector<u8> now;
             if (!ReadGuest(*s->as, *s, now) || now != s->shadow) s->known = false;
         }
-        ++stats_.write_backs;
+        ++stats_.write_backs, ++stats_.through_host;
     }
     ++stats_.flushes;
     const u64 took = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - began).count());
@@ -1050,6 +1050,19 @@ std::string SurfaceCache::WriteBack(const std::vector<CachedSurface*>& list) {
         b.ns += took / list.size();
     }
     return {};
+}
+std::string SurfaceCache::FilledMost() const {
+    std::lock_guard<std::mutex> l(backs_lock_);
+    std::vector<std::pair<u64, std::string>> most;
+    for (const auto& [address, n] : filled_) {
+        char t[160];
+        std::snprintf(t, sizeof t, "%u (%.1f MiB) %s at 0x%llx, %.1f KiB%s", n.times, static_cast<double>(n.bytes) / 1048576, n.buffer ? "a buffer" : "an image", static_cast<unsigned long long>(address), static_cast<double>(n.bytes) / n.times / 1024, n.near ? ", written by programs where it is" : "");
+        most.emplace_back(n.bytes, t);
+    }
+    std::sort(most.rbegin(), most.rend());
+    std::string out;
+    for (size_t k = 0; k < most.size() && k < 12; ++k) out += "\n    " + most[k].second;
+    return out;
 }
 std::string SurfaceCache::BackMostFor() const {
     std::lock_guard<std::mutex> l(backs_lock_);
@@ -1130,9 +1143,11 @@ std::string SurfaceCache::Mirror(AddressSpace& as, u64 address, u64 size, Cached
     // its bytes: on the device where it has just written them, else through the host
     ++mirror_uploads;
     Work::Did(Work::Buffers, 0, s.bytes);
+    if (const std::lock_guard<std::mutex> l(backs_lock_); filled_.size() < 2048 || filled_.count(s.address)) { Filled& n = filled_[s.address]; ++n.times; n.bytes += s.bytes; n.buffer = by_device; n.near = s.AnyPlace([&](const AddressSpace::Place& p) { return in_place.Near(p); }); }
     Device::Buffer staging;
     std::string why;
-    const bool near = (s.place || !s.pieces.empty()) && (by_device || s.AnyPlace([&](const AddressSpace::Place& p) { return in_place.Near(p) || !DirtyOver(p).empty(); }));
+    // (a large one: the card fetches it from the game's memory itself, not the processor)
+    const bool near = (s.place || !s.pieces.empty()) && (by_device || s.bytes >= u64{256} << 10 || s.AnyPlace([&](const AddressSpace::Place& p) { return in_place.Near(p) || !DirtyOver(p).empty(); }));
     const Because why_now(*this, "what a program reads or writes there");
     std::string failed;
     if (near && s.AnyPlace([&](const AddressSpace::Place& p) { return !(failed = FlushPlace(p, &as)).empty(); })) return failed;

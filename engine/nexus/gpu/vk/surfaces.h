@@ -300,6 +300,7 @@ public:
     CachedSurface* Under(const AddressSpace& as, u64 address, u64 row_bytes, u32 rows) const; // which one that is (none: null)
     u64 overwritten = 0;
     bool any_dirty() const { return !dirty_.empty(); }
+    bool MaybeDirty(u64 address, u64 size) const { return dirty_at_.Maybe(address, address + size); } // by the address it was drawn through
     bool Untouched(const AddressSpace::Place& p, u64 gpu_addr, const u8* host, u64 size) const; // nothing newer than guest memory is on the card, or on its way
     std::function<void()> on_dirty; // a surface has become newer than guest memory
     bool MaybeDirty(const AddressSpace::Place& p) const { return !dirty_.empty() && (placeless_ || !p || dirty_in_.Maybe(p.lo, p.hi)); }
@@ -315,6 +316,7 @@ public:
         u64 created = 0, reused = 0;          // Get: new images, cache hits
         u64 uploads = 0, unchanged = 0;       // clean surfaces whose guest bytes differed / matched
         u64 write_backs = 0, flushes = 0, readback_buffers = 0;     // surfaces written back; Flush calls that wrote any
+        u64 through_host = 0;                 // of the write-backs: those the processor did, which waits for the card
         u64 evictions = 0;
         u64 watched = 0;                      // clean surfaces known to be unchanged without a comparison
         u64 holds = 0;                        // dirty surfaces whose guest pages were held
@@ -346,6 +348,7 @@ public:
         Because& operator=(const Because&) = delete;
     };
     std::string BackMostFor() const;
+    std::string FilledMost() const; // what was brought into the card's memory for programs, for the log
     // Before a batch goes: the images that the game's own code reads in every picture are copied to its memory by the batch itself.
     // Whoever looks at one then waits for that batch at most, and mostly for nothing: the copy was asked for when it was read, the
     // graphics card stopped, and the copy made by the processor (9 times a picture in Final Fantasy Resonance).
@@ -360,6 +363,8 @@ private:
     int processor_ = 0;
     struct Back { u64 times = 0, ns = 0, bytes = 0; std::string first; };
     std::map<std::pair<std::string, const char*>, Back> backs_;
+    struct Filled { u32 times = 0; u64 bytes = 0; bool buffer = false, near = false; };
+    std::map<u64, Filled> filled_; // by address
     mutable std::mutex backs_lock_;
     std::string WriteBack(const std::vector<CachedSurface*>& list);
     std::string WriteInPlace(AddressSpace& as, std::vector<CachedSurface*>& list, bool ahead = false); // takes the ones it wrote out of `list`

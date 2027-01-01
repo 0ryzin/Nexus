@@ -3475,6 +3475,43 @@ int main(int argc, char** argv) {
             CHECK(said.size() == 2 && all.find("2x clear") != std::string::npos && all.find("0 (0..0), 0.2 (0.2..0.2), 1 (1..1), 0.50") != std::string::npos && all.find("0.25 (0.25..0.25)") != std::string::npos &&
                   all.find("launch 0x") != std::string::npos && all.find("64x32") != std::string::npos, "a frame described:\n%s", all.c_str());
         }
+        { // constants that were drawn (Ocarina of Time draws those of its light): the card brings them where a program reads them, and nobody waits
+            Rig q(&renderer);
+            using shader_programs::Ldc;
+            shader_asm::Asm k;
+            k.Emit(Ldc(4, 1, 0)); k.Emit(Ldc(5, 1, 4));
+            for (u32 n = 0; n < 4; ++n) k.Emit(Ldc(8 + n, 0, 0x100 + 4 * n));
+            for (u32 n = 0; n < 4; ++n) k.Emit(shader_programs::Top(0xeedc) | (8 + n) | (u64{4} << 8) | (u64{4 * n} << 20) | (u64{7} << 16) | (u64{1} << 45));
+            k.Exit();
+            const auto words = k.Finish();
+            constexpr u64 kProgram = kRegion + 0x1000, kDesc = kGpu + 0xF9000, kTo = kGpu + 0xC8000, kPtr = kGpu + 0xC9000;
+            q.Put(kProgram, words.data(), words.size() * 8);
+            const u64 to = kTo;
+            q.Put(kPtr, &to, 8);
+            q.Put(kTo, std::vector<u8>(64, 0).data(), 64);
+            q.Setup(colours, 1.0f);
+            q.Target(0xC0, true, 16 * 16);
+            q.Inc(0x0808, {16 * 16, 8}); // 16 x 8 texels of four floats, in rows
+            q.ClearValues(0.25f, 0.5f, 0.75f, 2.0f, 0, 0);
+            q.Inc(0x10F8, {0});
+            q.Inc(0x19D0, {0x3C});
+            u32 qmd[64] = {};
+            auto set = [&qmd](u32 hi, u32 lo, u32 v) { for (u32 b = lo; b <= hi; ++b) { const u32 bit = (v >> (b - lo)) & 1u; qmd[b / 32] = (qmd[b / 32] & ~(1u << (b % 32))) | (bit << (b % 32)); } };
+            set(583, 580, 1); set(579, 576, 7); set(287, 256, 0x1000); set(415, 384, 1); set(431, 416, 1); set(447, 432, 1); set(607, 592, 1); set(623, 608, 1); set(639, 624, 1);
+            set(640, 640, 1); set(959, 928, u32(kTarget)); set(967, 960, u32(kTarget >> 32)); set(991, 975, 0x200);
+            set(641, 641, 1); set(959 + 64, 928 + 64, u32(kPtr)); set(967 + 64, 960 + 64, u32(kPtr >> 32)); set(991 + 64, 975 + 64, 0x100);
+            q.Put(kDesc, qmd, sizeof qmd);
+            const auto before = renderer.waits().read + renderer.waits().write;
+            const u64 back = renderer.surface_cache().stats().through_host;
+            q.IncSub(1, 0x000, {0xB1C0}); q.IncSub(1, 0x1608, {u32(kRegion >> 32), u32(kRegion)});
+            q.IncSub(1, 0x02B4, {u32(kDesc >> 8)}); q.IncSub(1, 0x02BC, {3});
+            CHECK(q.Submit(gap), "constants that were drawn: %s", gap.c_str());
+            const u64 waited = renderer.waits().read + renderer.waits().write - before, came = renderer.surface_cache().stats().through_host - back;
+            float got[4] = {};
+            q.Get(kTo, got, 16);
+            CHECK(got[0] == 0.25f && got[1] == 0.5f && got[2] == 0.75f && got[3] == 2.0f, "constants that were drawn: %g %g %g %g", got[0], got[1], got[2], got[3]);
+            if (dev->caps().direct_images && dev->caps().host_import && !Rig::Swapped()) CHECK(!waited && !came, "constants that were drawn: %llu waits, %llu brought by the processor", (unsigned long long)waited, (unsigned long long)came);
+        }
         { // the same as small pictures on one sheet, and the draw that makes a target bright without green has a line of its own
             Rig q(&renderer);
             renderer.scene().Finish();

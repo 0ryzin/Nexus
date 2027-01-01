@@ -534,11 +534,14 @@ bool VulkanRenderer::ReadInPlace(AddressSpace& as, u64 address, u64 size, VkBuff
         ++spared;
         return true;
     }
-    if (!batch_in_place_ || !dev_.busy() || !view_.available()) return false;
+    if (!dev_.busy() || !view_.available()) return false;
+    const bool maybe_drawn = surfaces_.any_dirty() && surfaces_.MaybeDirty(address, size);
+    if (!batch_in_place_ && !maybe_drawn) return false;
     const AddressSpace::Place at = as.Resolve(address, size);
     if (!at) return false;
     const u64 done = dev_.completed();
-    if (!uses_.Over(at, true, done)) return false;
+    // (what was drawn there goes to memory by the card's own hand first, below: Ocarina of Time draws the constants of its light)
+    if (!(batch_in_place_ && uses_.Over(at, true, done)) && !(maybe_drawn && !surfaces_.DirtyOver(at).empty())) return false;
     if (!view_.Reach(as, address, size, buffer, offset)) { buffer = VK_NULL_HANDLE; return false; }
     if (surfaces_.any_dirty() && !surfaces_.FlushPlace(at, &as).empty()) { buffer = VK_NULL_HANDLE; return false; } // (the usual way says why)
     read_in_place_.push_back(at);

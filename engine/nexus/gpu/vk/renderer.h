@@ -99,6 +99,7 @@ public:
     const Waits& waits() const { return why_waited_; }
     bool distrust_tables = false; // (tests: as if every table came out as one colour)
     std::string BackMostFor() const { return surfaces_.BackMostFor(); }
+    std::string FilledMost() const { return surfaces_.FilledMost(); }
     std::string WaitedMostFor() const; // the most frequent reasons to wait before a read, for the performance log
     std::atomic<u64> spared{0};        // reads in place that would have waited
     void SetConcurrent(bool on) override { surfaces_.lock = &lock; surfaces_.concurrent = on; }

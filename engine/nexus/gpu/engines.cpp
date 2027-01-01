@@ -274,6 +274,7 @@ Exec InlineToMemory::Flush(const std::array<u32, 0x1000>& regs, Ctx& c) {
     const u32 line = R(0x180), lines = R(0x184);
     const u64 dst = (u64{R(0x188) & 0xFF} << 32) | R(0x18C);
     c.gpu.PutThere(dst, u64{line} * lines, 0);
+    const AddressSpace::Reading what(c.as, "data that comes with the commands");
     std::string why;
     const auto tell = [&](u64 bytes) { // (what the processor then waits for)
         if (c.gpu.renderer && c.gpu.renderer->OnTheCard(c.as, dst, std::min<u64>(bytes, 4096)))
@@ -2096,6 +2097,7 @@ private:
         return true;
     }
     Exec Copy(Ctx& c) {
+        const AddressSpace::Reading what(c.as, "a copy of the 2D engine");
         if (R(0x2AC) != 3 && R(0x2AC) != 0) return c.Gap("2D operation " + std::to_string(R(0x2AC)) + " (ROP and blending)");
         if (R(0x29C) & 1) return c.Gap("2D copy with a colour key");
         const bool corner = R(0x88C) & 1, bilinear = R(0x88C) & 0x10; // SET_PIXELS_FROM_MEMORY_SAMPLE_MODE ORIGIN, FILTER
