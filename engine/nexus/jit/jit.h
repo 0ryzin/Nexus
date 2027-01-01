@@ -40,7 +40,8 @@ struct JitOptions {
     TranslateOptions translate;
     bool optimize = true;          // run the IR passes
     bool native_simd = true;       // floating point and SIMD on the host's own unit, where the back end can (simd.h)
-    size_t code_capacity = 256u << 20; // for each emulated core; memory is only taken as it fills
+    size_t code_capacity = 256u << 20; // for all cores that share it; memory is only taken as it fills
+    unsigned code_parts = 8;           // it is in so many parts: when all are full, the oldest one goes, and the others stay
     // Tests only: generate code for another host and run its blocks with `run_block` (tools/a64_host_sim.h
     // runs ARM64 code on any host).
     HostIsa isa = kHostIsa;
@@ -84,7 +85,7 @@ private:
     friend class Jit;
     // What a block's code points to besides links; it stays as long as the code does.
     struct Kept { std::deque<cpu::Inst> decoded; std::deque<SimdForm> forms; };
-    struct Chunk { std::unique_ptr<ExecArena> arena; std::vector<std::unique_ptr<Kept>> kept; u64 retired = 0; };
+    struct Chunk { std::unique_ptr<ExecArena> arena; std::vector<std::unique_ptr<Kept>> kept; std::vector<u64> keys; u64 retired = 0; }; // keys: whose code is or was in it
     struct Page { u32 who = 0, version = 0; std::vector<u64> keys; }; // which recompilers know blocks from it; counts its changes
 
     // The block, if there is one; recompiler `who` is told of changes from now on. Otherwise null and the versions of the pages
@@ -95,7 +96,8 @@ private:
     const Link* LinkTo(u64 key);
     void Drop(u64 addr, u64 size); // the pages' blocks, without telling who knows them
     void Forget(Page& p);          // under lock_
-    void Restart(u64 seen);        // without any code, if that has not happened since `seen`; the old code goes when no core is in it
+    void Restart(u64 seen, bool all = true); // without any code (or without the oldest part), if that has not happened since `seen`; the old code goes when no core is in it
+    void Begin(size_t least = 0);  // under lock_: a new part
     void FreeOld();                // under lock_
 
     mutable std::mutex lock_;
@@ -106,7 +108,9 @@ private:
     const void* thunks_[kThunks] = {};
     Link nowhere_; // always out
     size_t capacity_ = 0;
-    Chunk now_;
+    unsigned parts_ = 1;
+    Chunk now_;             // the part that is being filled
+    std::deque<Chunk> full_; // the full ones, the oldest first
     std::vector<Chunk> old_;
     struct Made { const void* code = nullptr; bool used = false; };
     std::unordered_map<u64, Made> cache_;

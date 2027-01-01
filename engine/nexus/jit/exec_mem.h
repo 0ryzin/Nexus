@@ -24,6 +24,7 @@ public:
     const void* Commit(const u8* code, size_t n);
     void Reset();
     size_t used() const { return used_; }
+    bool Has(const void* code) const { return static_cast<const u8*>(code) >= base_ && static_cast<const u8*>(code) < base_ + capacity_; }
     size_t capacity() const { return capacity_; }
     static size_t PageSize();
 

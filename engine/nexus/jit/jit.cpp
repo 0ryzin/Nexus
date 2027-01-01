@@ -117,7 +117,8 @@ unsigned SharedCode::Add(Jit& j, const JitOptions& opt) {
     if (!stub_) {
         capacity_ = opt.code_capacity;
         stub_ = std::make_unique<ExecArena>(1);
-        now_.arena = std::make_unique<ExecArena>(capacity_);
+        parts_ = std::max(opt.code_parts, 1u);
+        Begin();
         size_t leave = 0, thunks[kThunks] = {};
         const void* code = nullptr;
         if (opt.isa == HostIsa::X64) {
@@ -164,9 +165,15 @@ const void* SharedCode::Publish(unsigned who, u64 key, u64 first, u64 last, cons
         if (core && !it->second.used) { it->second.used = true; used_.push_back(key); }
         return it->second.code;
     }
-    const void* const at = now_.arena->Commit(code, n);
+    const void* at = now_.arena->Commit(code, n);
+    if (!at && full_.size() + 1 < parts_) { // the next part
+        full_.push_back(std::move(now_));
+        Begin(n);
+        at = now_.arena->Commit(code, n);
+    }
     if (!at) { full = true; return nullptr; }
     ours = true;
+    now_.keys.push_back(key);
     if (kept) now_.kept.push_back(std::move(kept));
     for (u64 p = first; p <= last; ++p) pages_[p].keys.push_back(key);
     cache_[key] = {at, core};
@@ -201,16 +208,36 @@ void SharedCode::Drop(u64 addr, u64 size) {
     } else for (u64 p = first; p <= last; ++p)
         if (const auto it = pages_.find(p); it != pages_.end()) Forget(it->second);
 }
-void SharedCode::Restart(u64 seen) {
+void SharedCode::Begin(size_t least) {
+    now_ = Chunk{};
+    now_.arena = std::make_unique<ExecArena>(std::max(capacity_ / parts_, least + 64));
+}
+void SharedCode::Restart(u64 seen, bool all) {
     std::lock_guard<std::mutex> g(lock_);
     if (restarts_ != seen) return; // (another core has just done it)
-    for (auto& [at, p] : pages_) { ++p.version; p.keys.clear(); }
-    cache_.clear();
-    for (auto& [key, l] : links_) Lead(*l, leave_);
-    now_.retired = ++restarts_;
-    old_.push_back(std::move(now_));
-    now_ = Chunk{};
-    now_.arena = std::make_unique<ExecArena>(capacity_);
+    if (!all && !full_.empty()) {
+        // Only the oldest part goes. All of it at once would have to be translated again while the game waits: in Final Fantasy
+        // Resonance that was half a gigabyte, in the middle of a battle. (The pages keep the keys: what is made again there is the same.)
+        Chunk& c = full_.front();
+        for (const u64 key : c.keys)
+            if (const auto it = cache_.find(key); it != cache_.end() && c.arena->Has(it->second.code)) {
+                cache_.erase(it);
+                if (const auto l = links_.find(key); l != links_.end()) Lead(*l->second, leave_);
+            }
+        c.retired = ++restarts_;
+        old_.push_back(std::move(c));
+        full_.pop_front();
+        full_.push_back(std::move(now_));
+    } else {
+        for (auto& [at, p] : pages_) { ++p.version; p.keys.clear(); }
+        cache_.clear();
+        for (auto& [key, l] : links_) Lead(*l, leave_);
+        full_.push_back(std::move(now_));
+        ++restarts_;
+        for (Chunk& c : full_) { c.retired = restarts_; old_.push_back(std::move(c)); }
+        full_.clear();
+    }
+    Begin();
     FreeOld();
 }
 void SharedCode::FreeOld() {
@@ -565,7 +592,7 @@ const void* Jit::Translate(u64 key, u64 first, u64 last, const u32 version[2], b
     }
     if (full && preparing_) return nullptr; // (the cores decide)
     if (full) { // start over
-        shared_->Restart(restarts_);
+        shared_->Restart(restarts_, false);
         ++stats_.arena_resets;
         return nullptr;
     }

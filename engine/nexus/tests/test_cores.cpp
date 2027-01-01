@@ -98,12 +98,52 @@ void OneCodeForAll() {
         m.RemoveWriteObserver(&observer);
     }
 }
+
+// A program of more code than there is room for, in parts: only the oldest part goes, so that most of what the program runs all the time
+// is still there. (All of it went once: a game waited for half a gigabyte of code to be made again.)
+void OnePartGoes() {
+    constexpr u64 kMain = 0x100000, kFunctions = 0x200000, kEach = 64;
+    constexpr u32 kCount = 4096;
+    mem::AddressSpace m(39);
+    m.MapNew(kMain, 0x1000, mem::PermRWX);
+    m.MapNew(kFunctions, kCount * kEach, mem::PermRWX);
+    const u32 main[] = {0xD63F0040, 0x91010042, 0xF1000421, 0x54FFFFA1, 0xD4000001}; // (as above)
+    m.Write(kMain, main, sizeof main);
+    for (u32 k = 0; k < kCount; ++k) {
+        const u32 f[] = {0x91000000u | (k % 4000) << 10, 0x14000001, 0xD65F03C0};
+        m.Write(kFunctions + k * kEach, f, sizeof f);
+    }
+    for (const unsigned parts : {1u, 8u}) {
+        jit::SharedCode shared;
+        jit::JitOptions o;
+        o.code_capacity = size_t{512} << 10;
+        o.code_parts = parts;
+        jit::Jit j(m, o);
+        j.Share(shared);
+        size_t most = 0, least_after = ~size_t{0};
+        u32 wrong = 0;
+        for (u32 k = 0; k < kCount; k += 16) { // sixteen new functions at a time
+            cpu::State& s = j.state();
+            s.pc = kMain; s.x[0] = 0; s.x[1] = 16; s.x[2] = kFunctions + k * kEach;
+            cpu::HaltInfo h;
+            while ((h = j.Run(3000)).reason == cpu::Halt::StepLimit) {}
+            u64 sum = 0;
+            for (u32 n = k; n < k + 16; ++n) sum += n % 4000;
+            wrong += h.reason != cpu::Halt::Svc || s.x[0] != sum;
+            most = std::max(most, shared.blocks());
+            if (j.stats().arena_resets) least_after = std::min(least_after, shared.blocks());
+        }
+        CHECK(!wrong && j.stats().arena_resets, "code in %u parts: %u wrong, full %llu times", parts, wrong, (unsigned long long)j.stats().arena_resets);
+        if (parts == 8) CHECK(least_after * 10 > most * 7, "code in %u parts: of %zu blocks %zu stayed", parts, most, least_after);
+    }
+}
 } // namespace
 
 int main(int argc, char** argv) {
     const u64 rounds = argc > 1 ? std::strtoull(argv[1], nullptr, 0) : 3000;
     if (!jit::Jit::HostSupported()) { std::printf("test_cores: no recompiler for this host, skipped\n"); return 0; }
     OneCodeForAll();
+    OnePartGoes();
     mem::AddressSpace m(39);
     jit::SharedCode shared;
     Observer observer(shared);
