@@ -41,6 +41,9 @@ struct TexturePlan {
     // Compressed blocks that the device cannot sample are unpacked on upload (gpu/astc.h, gpu/etc2.h) to texels of
     // `unpacked` bytes (0: they are not).
     u32 unpacked = 0;
+    // Or made into BC7, BC5 or BC4 by the graphics card (gpu/vk/recoder.h): `packed` is what bc7.comp makes, plus 1.
+    u32 packed = 0;
+    bool Pack(const Device& dev); // from then on so, when it is ASTC that the device lacks and worth it
     VkFormat odd = VK_FORMAT_UNDEFINED; // the uncompressed format that is unpacked, its components kept in their places
     void Unpack(const u8* blocks, u32 width, u32 height, u8* out) const;
     bool shadow = false;       // the shader samples it with a depth comparison

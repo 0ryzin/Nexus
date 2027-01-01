@@ -412,7 +412,10 @@ std::string VulkanRenderer::AfterWork(AddressSpace& as) {
     if (const auto now = std::chrono::steady_clock::now(); now - budget_looked_ > std::chrono::milliseconds(500)) { // other programs come and go
         budget_looked_ = now;
         const VkDeviceSize all = dev_.ImageBudget();
-        if (!fixed_budgets) { textures_.set_budget(all / 8 * 5); surfaces_.set_budget(all / 8 * 3); }
+        if (!fixed_budgets) { // what the targets do not need is the textures'
+            surfaces_.set_budget(all / 8 * 3);
+            textures_.set_budget(std::max(all / 8 * 5, all - std::min(all, VkDeviceSize{surfaces_.image_bytes()} + all / 16)));
+        }
     }
     return {};
 }
@@ -576,6 +579,9 @@ const VulkanRenderer::InPlaceUse* VulkanRenderer::UseOver(const AddressSpace& as
     const u64 done = dev_.completed();
     if (const AddressSpace::Place at = as.Resolve(gpu_addr, size)) return uses_.Over(at, writes_only, done);
     if (!uses_.Over({}, writes_only, done)) return nullptr;
+    // Where no memory is, nothing is in the way. (A place that is not known counts as everywhere: Ocarina of Time writes a signal to address 0
+    // several times a picture, and waited for all of the card's work each time.)
+    if (size <= 4096 && !as.Find(gpu_addr) && !as.Find(gpu_addr + size - 1)) return nullptr;
     const InPlaceUse* u = nullptr;
     ForPlaces(as, gpu_addr, size, [&](const AddressSpace::Place& p) { if (!u) u = uses_.Over(p, writes_only, done); });
     return u;

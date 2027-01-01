@@ -3930,6 +3930,46 @@ int main(int argc, char** argv) {
                 CHECK(plainly > 12 * int(kW * kH) / 4, "ASTC %x: only %d texels are not the error colour", comps, plainly);
             }
     } else std::printf("note: ASTC decoding not compared (the device has none)\n");
+    { // 10c2: larger ones that the device lacks: made into BC by the graphics card, against those that the processor unpacks
+        std::string why;
+        vk::DeviceOptions with, without;
+        with.astc = without.astc = false;
+        without.recode = false;
+        auto packs = vk::Device::Create(with, why), unpacks = vk::Device::Create(without, why);
+        CHECK(packs && unpacks, "devices without ASTC: %s", why.c_str());
+        vk::VulkanRenderer first(*packs), other(*unpacks);
+        u32 seed = 99;
+        const auto rnd = [&] { seed = seed * 1664525 + 1013904223; return seed >> 8; };
+        for (const u32 comps : {0x40u, 0x44u}) // BC7, or BC5 or BC4 where the header names two components or one
+            for (const u32 seen : {4u, 2u, 1u})
+                for (const u32 lod : {0u, 1u, 2u}) {
+                    auto tic = tic_tsc::BlockLinear(comps, 2, kTexture, 256, 128, 1, 1, 2);
+                    if (seen == 2) tic.Set(21, 19, 5).Set(24, 22, 3).Set(27, 25, 0).Set(30, 28, 7); // A, G, 0, 1
+                    if (seen == 1) tic.Set(21, 19, 4).Set(24, 22, 4).Set(27, 25, 4).Set(30, 28, 4); // B
+                    tic.Set(227, 224, lod).Set(231, 228, lod);
+                    TextureLayout l;
+                    CHECK(LayoutTexture(DecodeTic(tic.w), TextureComponents(comps), l, why) && l.levels == 3, "ASTC with levels: %s", why.c_str());
+                    std::vector<u8> mem(l.total_bytes);
+                    for (size_t i = 0; i + 16 <= mem.size(); i += 16) { // one colour each
+                        mem[i] = 0xFC; mem[i + 1] = 0xFD; std::memset(&mem[i + 2], 0xFF, 6);
+                        for (u32 k = 8; k < 16; ++k) mem[i + k] = u8(rnd());
+                    }
+                    std::vector<u8> got[2];
+                    for (int d = 0; d < 2; ++d) {
+                        Rig r(d ? static_cast<Renderer*>(&other) : &first);
+                        texture_rig(r, tic, tic_tsc::Sampler(1, 1, 2));
+                        r.Put(kTexture, mem.data(), mem.size());
+                        r.Draw();
+                        CHECK(r.Submit(gap), "ASTC %x made into BC: %s", comps, gap.c_str());
+                        got[d].resize(kW * kH * 4);
+                        r.Get(kTarget, got[d].data(), got[d].size());
+                    }
+                    int worst = 0, set = 0;
+                    for (size_t i = 0; i < got[0].size(); ++i) { worst = std::max(worst, std::abs(got[0][i] - got[1][i])); set += got[1][i] != 0; }
+                    CHECK(worst <= 1 && set > int(kW * kH), "ASTC %x made into BC, %u components, level %u: off by %d (%d not 0)", comps, seen, lod, worst, set);
+                }
+        CHECK(!vk::Recoder::On(*packs) || (first.recoded() == 54 && !other.recoded()), "levels made into BC: %llu and %llu", static_cast<unsigned long long>(first.recoded()), static_cast<unsigned long long>(other.recoded()));
+    }
     // Random texels of a format, drawn by this renderer and by one for a device without it (NEXUS unpacks them there).
     const auto unpacked_alike = [&](const char* name, Renderer& other, u32 comps, u32 kind) { // kind 12: sRGB
         std::string why;

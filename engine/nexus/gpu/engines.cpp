@@ -1689,6 +1689,15 @@ private:
             for (const TextureHeader& h : images)
                 if (PlainColours(h) && u64{h.width} * h.height <= 16 * u64{call.grid[0]} * iface.compute_block[0] * call.grid[1] * iface.compute_block[1] && (!out || u64{h.width} * h.height > u64{out->width} * out->height)) out = &h;
         c.gpu.TellOnce("a pass of a neural network over " + std::to_string(call.grid[0]) + "x" + std::to_string(call.grid[1]) + " blocks has: " + (seen.empty() ? "no pictures that are known" : seen));
+        // Not a film but the game's own picture, made larger and smoothed in one pass whose blocks are not those of NetworkStandIn: what goes in
+        // and what comes out are in the formats of colours that can be brighter than white. (Ocarina of Time's world: a film's last picture, or
+        // one that was never drawn, was put there instead, and all but the map and the signs was black.)
+        if (out && out->components == 0x21)
+            for (const TextureHeader& h : textures) {
+                if ((h.components != 0x20 && h.components != 0x21) || h.address == out->address || h.version != TicVersion::BlockLinear || h.block_width_log2 || h.multi_sample_count ||
+                    (h.type != TicType::D2 && h.type != TicType::D2NoMipmap) || h.width > out->width || h.height > out->height || h.width < out->width / 4) continue;
+                return ShowScene(h, *out, c);
+            }
         const auto without = [&](const std::string& what) {
             std::string all = "the film that a neural network enlarges cannot be shown stretched: " + what + "; blocks of " + std::to_string(iface.compute_block[0]) + "x" + std::to_string(iface.compute_block[1]) + "; written before:";
             for (const BlitSurface& s : written_) if (s.address) all += " " + std::to_string(s.width) + "x" + std::to_string(s.height) + " format " + Hex(s.format) + " at " + Hex(s.address);
@@ -1762,21 +1771,24 @@ private:
             if (out.components != kFloats11 || (in.components != kFloats11 && in.components != kSharedExponent)) continue;
             const auto covers = [&](u32 n, u32 i) { const u64 all = u64{call.grid[i]} * iface.compute_block[i]; return all >= n && all < u64{n} + iface.compute_block[i]; };
             if (!covers(out.width, 0) || !covers(out.height, 1)) continue;
-            BlitSurface from;
-            from.format = 0xE0;
-            from.width = in.width;
-            from.height = in.height;
-            const bool finished = c.gpu.renderer->LatestPicture(c.as, from, out.address);
-            if (!finished) {
-                from.address = in.address;
-                from.bl = BlockLinear{in.width * 4, in.height, 1, in.block_height_log2, in.block_depth_log2};
-            }
-            if (!Stretch(from, out, 0xE0, c)) return false;
-            c.gpu.TellOnce("the game smooths its picture with a neural network (" + std::to_string(in.width) + "x" + std::to_string(in.height) + " to " + std::to_string(out.width) + "x" +
-                           std::to_string(out.height) + "), which NEXUS does not run yet: " + (finished ? "the picture is shown as it was drawn" : "what goes into it is shown"));
-            return true;
+            return ShowScene(in, out, c);
         }
         return FilmStandIn(call, iface, c);
+    }
+    bool ShowScene(const TextureHeader& in, const TextureHeader& out, Ctx& c) {
+        BlitSurface from;
+        from.format = 0xE0;
+        from.width = in.width;
+        from.height = in.height;
+        const bool finished = c.gpu.renderer->LatestPicture(c.as, from, out.address);
+        if (!finished) {
+            from.address = in.address;
+            from.bl = BlockLinear{in.width * 4, in.height, 1, in.block_height_log2, in.block_depth_log2};
+        }
+        if (!Stretch(from, out, 0xE0, c)) return false;
+        c.gpu.TellOnce("the game smooths its picture with a neural network (" + std::to_string(in.width) + "x" + std::to_string(in.height) + " to " + std::to_string(out.width) + "x" +
+                       std::to_string(out.height) + "), which NEXUS does not run yet: " + (finished ? "the picture is shown as it was drawn" + std::string(from.address == in.address ? ", which is what goes into it" : "") : "what goes into it is shown"));
+        return true;
     }
     // Compiles the program and runs it over the call's grid.
     Exec Start(u64 program, ComputeCall& call, shader::StageInterface& iface, Ctx& c) {

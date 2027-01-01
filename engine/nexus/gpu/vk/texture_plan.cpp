@@ -68,6 +68,29 @@ void UnpackOdd(VkFormat f, const u8* in, u64 texels, u8* out) {
 }
 } // namespace
 
+bool TexturePlan::Pack(const Device& dev) {
+    const TextureLevel& top = layout.level[0];
+    if (!unpacked || odd != VK_FORMAT_UNDEFINED || header.components < 0x40 || image_type != VK_IMAGE_TYPE_2D || top.depth != 1 || u64{top.width} * top.height < 64 * 64) return false;
+    // what the program sees of it: one component or two go by themselves, nearer to what they are
+    u32 seen[4], n = 0;
+    for (const u32 s : header.source) if (s >= 2 && s <= 5 && std::find(seen, seen + n, s - 2) == seen + n) seen[n++] = s - 2;
+    u32 what = 0;
+    VkFormat f = header.srgb ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK;
+    if (!header.srgb && n && n <= 2) {
+        what = (seen[0] + 1) | (n == 2 ? (seen[1] + 1) << 8 : 0);
+        f = n == 2 ? VK_FORMAT_BC5_UNORM_BLOCK : VK_FORMAT_BC4_UNORM_BLOCK;
+    }
+    constexpr VkFormatFeatureFlags kWant = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    if ((dev.FormatProperties(f).optimalTilingFeatures & kWant) != kWant) return false;
+    if (what) {
+        VkComponentSwizzle* const to[4] = {&swizzle.r, &swizzle.g, &swizzle.b, &swizzle.a};
+        for (u32 i = 0; i < 4; ++i) if (const u32 s = header.source[i]; s >= 2 && s <= 5) *to[i] = s - 2 == seen[0] ? VK_COMPONENT_SWIZZLE_R : VK_COMPONENT_SWIZZLE_G;
+    }
+    format = f;
+    packed = what + 1;
+    return true;
+}
+
 void TexturePlan::Unpack(const u8* blocks, u32 width, u32 height, u8* out) const {
     if (odd != VK_FORMAT_UNDEFINED) return UnpackOdd(odd, blocks, u64{width} * height, out);
     if (EtcKind k; EtcOf(header, k)) DecodeEtc(blocks, width, height, k, out);

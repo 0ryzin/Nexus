@@ -1,0 +1,238 @@
+#version 460
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Texels of four bytes to BC7 blocks (or BC5, BC4 where a program sees two components or one), by the graphics card: what is unpacked
+// from ASTC takes a quarter of the memory then, or an eighth. One block of 4 x 4 for each thread. BC7's layout: the Khronos Data
+// Format Specification. Used of it: mode 6 (one line through the four components, 16 steps) and mode 5 (a line through three, and one
+// component by itself, four steps each), whichever is nearer. Original NEXUS code.
+// bc7_spv.inc is this file: glslangValidator -V --target-env vulkan1.2 bc7.comp --vn kBc7Spv -o bc7_spv.inc
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[]; };
+layout(push_constant) uniform Plan {
+    uint64_t from, to; // texels in rows; blocks in rows
+    uint width, height; // texels
+    uint what;          // 0: BC7; else the components that are wanted: first + 1, second + 1 << 8 (0: BC4)
+    uint unused;
+} c;
+
+vec4 px[16]; // 0..255
+uvec4 bits;  // what is written
+uint at;
+void Put(uint v, uint n) {
+    const uint i = at >> 5, s = at & 31;
+    bits[i] |= v << s;
+    if (s + n > 32) bits[i + 1] |= v >> (32 - s);
+    at += n;
+}
+
+// The line through the texels: where it starts and ends. `use`: the components that count.
+void Line(vec4 use, out vec4 lo, out vec4 hi) {
+    vec4 mean = vec4(0), low = vec4(255), high = vec4(0);
+    for (uint i = 0; i < 16; ++i) { mean += px[i]; low = min(low, px[i]); high = max(high, px[i]); }
+    mean /= 16;
+    mat4 cov = mat4(0);
+    for (uint i = 0; i < 16; ++i) { const vec4 d = (px[i] - mean) * use; cov += outerProduct(d, d); }
+    vec4 axis = (high - low) * use;
+    // (the sign of each component against the one that varies most)
+    uint top = 0;
+    for (uint k = 1; k < 4; ++k) if (axis[k] > axis[top]) top = k;
+    for (uint k = 0; k < 4; ++k) if (cov[top][k] < 0) axis[k] = -axis[k];
+    for (uint k = 0; k < 6; ++k) {
+        axis = cov * axis;
+        const float n = max(max(abs(axis.x), abs(axis.y)), max(abs(axis.z), abs(axis.w)));
+        if (n < 1e-6) break;
+        axis /= n;
+    }
+    const float n = dot(axis, axis);
+    if (n < 1e-6) { lo = hi = mean; return; }
+    float from = 1e9, to = -1e9;
+    for (uint i = 0; i < 16; ++i) { const float t = dot(px[i] - mean, axis) / n; from = min(from, t); to = max(to, t); }
+    lo = clamp(mean + axis * from, vec4(0), vec4(255));
+    hi = clamp(mean + axis * to, vec4(0), vec4(255));
+}
+// Ends that fit better the steps that the texels took (least squares), for weights of 0..1.
+bool Fit(float w[16], inout vec4 lo, inout vec4 hi) {
+    float aa = 0, ab = 0, bb = 0;
+    vec4 ax = vec4(0), bx = vec4(0);
+    for (uint i = 0; i < 16; ++i) { const float b = w[i], a = 1 - b; aa += a * a; ab += a * b; bb += b * b; ax += a * px[i]; bx += b * px[i]; }
+    const float det = aa * bb - ab * ab;
+    if (abs(det) < 1e-4) return false;
+    lo = clamp((ax * bb - bx * ab) / det, vec4(0), vec4(255));
+    hi = clamp((bx * aa - ax * ab) / det, vec4(0), vec4(255));
+    return true;
+}
+
+const uint kSteps16[16] = uint[](0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64);
+const uint kSteps4[4] = uint[](0, 21, 43, 64);
+
+// ---- mode 6 ----
+struct Six { uvec4 lo, hi; uint index[16]; float error; }; // ends of 8 bits, whose lowest one is the same for all four
+uvec4 Seven(vec4 e, bool opaque) { // the nearest with one low bit for all
+    const uvec4 a = uvec4(clamp(round(e / 2), vec4(0), vec4(127))) * 2, b = uvec4(clamp(round((e - 1) / 2), vec4(0), vec4(127))) * 2 + 1;
+    const vec4 da = vec4(a) - e, db = vec4(b) - e;
+    return opaque || dot(db, db) < dot(da, da) ? b : a; // (255 is odd)
+}
+void Steps6(inout Six s) {
+    const vec4 lo = vec4(s.lo), d = vec4(s.hi) - lo;
+    const float n = dot(d, d);
+    s.error = 0;
+    for (uint i = 0; i < 16; ++i) {
+        const float t = n > 0 ? clamp(dot(px[i] - lo, d) / n, 0, 1) : 0;
+        uint best = uint(t * 15 + 0.5);
+        float least = 1e30;
+        for (uint k = max(best, 1) - 1; k <= min(best + 1, 15); ++k) {
+            const uvec4 v = (s.lo * (64 - kSteps16[k]) + s.hi * kSteps16[k] + 32) >> 6;
+            const vec4 e = vec4(v) - px[i];
+            const float q = dot(e, e);
+            if (q < least) { least = q; s.index[i] = k; }
+        }
+        s.error += least;
+    }
+}
+void Put6(Six s) {
+    bits = uvec4(0);
+    at = 0;
+    if (s.index[0] >= 8) { // (the first one's top bit is not written)
+        const uvec4 t = s.lo; s.lo = s.hi; s.hi = t;
+        for (uint i = 0; i < 16; ++i) s.index[i] = 15 - s.index[i];
+    }
+    Put(0x40, 7);
+    for (uint k = 0; k < 4; ++k) { Put(s.lo[k] >> 1, 7); Put(s.hi[k] >> 1, 7); }
+    Put(s.lo.x & 1, 1);
+    Put(s.hi.x & 1, 1);
+    for (uint i = 0; i < 16; ++i) Put(s.index[i], i == 0 ? 3 : 4);
+}
+
+// ---- mode 5, with one component by itself ----
+struct Five { uint alone; uvec4 lo, hi; uint colours[16], other[16]; float error; };
+uvec3 Wide(uvec3 v) { return v << 1 | v >> 6; }
+void Try5(uint alone, inout Five best) {
+    vec4 use = vec4(1);
+    use[alone] = 0;
+    vec4 lo, hi;
+    Line(use, lo, hi);
+    Five s;
+    s.alone = alone;
+    float low = 255, high = 0;
+    for (uint i = 0; i < 16; ++i) { low = min(low, px[i][alone]); high = max(high, px[i][alone]); }
+    for (uint round_ = 0; round_ < 2; ++round_) {
+        // (in the block the component by itself takes alpha's place, and alpha takes its own)
+        vec4 a = lo, b = hi;
+        if (alone != 3) { a[alone] = lo.a; b[alone] = hi.a; }
+        s.lo = uvec4(uvec3(round(a.rgb * 127 / 255)), uint(round(low)));
+        s.hi = uvec4(uvec3(round(b.rgb * 127 / 255)), uint(round(high)));
+        const uvec3 wl = Wide(s.lo.rgb), wh = Wide(s.hi.rgb);
+        vec3 steps[4];
+        float ones[4];
+        for (uint k = 0; k < 4; ++k) {
+            steps[k] = vec3((wl * (64 - kSteps4[k]) + wh * kSteps4[k] + 32) >> 6);
+            ones[k] = float((s.lo.a * (64 - kSteps4[k]) + s.hi.a * kSteps4[k] + 32) >> 6);
+        }
+        s.error = 0;
+        float w[16];
+        for (uint i = 0; i < 16; ++i) {
+            vec4 p = px[i];
+            if (alone != 3) p = vec4(alone == 0 ? p.a : p.r, alone == 1 ? p.a : p.g, alone == 2 ? p.a : p.b, p[alone]);
+            float l = 1e30, o = 1e30;
+            for (uint k = 0; k < 4; ++k) {
+                const vec3 e = steps[k] - p.rgb;
+                const float q = dot(e, e), r = (ones[k] - p.a) * (ones[k] - p.a);
+                if (q < l) { l = q; s.colours[i] = k; }
+                if (r < o) { o = r; s.other[i] = k; }
+            }
+            s.error += l + o;
+            w[i] = float(kSteps4[s.colours[i]]) / 64;
+        }
+        if (s.error < best.error) best = s;
+        if (!Fit(w, lo, hi)) break;
+    }
+}
+void Put5(Five s) {
+    bits = uvec4(0);
+    at = 0;
+    if (s.colours[0] >= 2) {
+        const uvec3 t = s.lo.rgb; s.lo.rgb = s.hi.rgb; s.hi.rgb = t;
+        for (uint i = 0; i < 16; ++i) s.colours[i] = 3 - s.colours[i];
+    }
+    if (s.other[0] >= 2) {
+        const uint t = s.lo.a; s.lo.a = s.hi.a; s.hi.a = t;
+        for (uint i = 0; i < 16; ++i) s.other[i] = 3 - s.other[i];
+    }
+    Put(0x20, 6);
+    Put(s.alone == 3 ? 0 : s.alone + 1, 2); // which one alpha changes places with
+    for (uint k = 0; k < 3; ++k) { Put(s.lo[k], 7); Put(s.hi[k], 7); }
+    Put(s.lo.a, 8);
+    Put(s.hi.a, 8);
+    for (uint i = 0; i < 16; ++i) Put(s.colours[i], i == 0 ? 1 : 2);
+    for (uint i = 0; i < 16; ++i) Put(s.other[i], i == 0 ? 1 : 2);
+}
+
+uvec2 One(uint k) { // BC4, of one component: two ends and six steps between them
+    float low = 255, high = 0;
+    for (uint i = 0; i < 16; ++i) { low = min(low, px[i][k]); high = max(high, px[i][k]); }
+    uvec2 o = uvec2(uint(high) | uint(low) << 8, 0);
+    if (high == low) return o; // (every step is the first end)
+    uint place = 16;
+    for (uint i = 0; i < 16; ++i, place += 3) {
+        const uint t = uint((high - px[i][k]) / (high - low) * 7 + 0.5); // 0: the high end, 7: the low one
+        const uint code = t == 0 ? 0 : t == 7 ? 1 : t + 1;
+        if (place < 32) { o.x |= code << place; if (place > 29) o.y |= code >> (32 - place); }
+        else o.y |= code << (place - 32);
+    }
+    return o;
+}
+
+void main() {
+    const uint nx = (c.width + 3) / 4, ny = (c.height + 3) / 4;
+    if (gl_GlobalInvocationID.x >= nx || gl_GlobalInvocationID.y >= ny) return;
+    bool same = true;
+    float alpha = 255;
+    for (uint i = 0; i < 16; ++i) {
+        const uint x = min(gl_GlobalInvocationID.x * 4 + (i & 3), c.width - 1), y = min(gl_GlobalInvocationID.y * 4 + (i >> 2), c.height - 1);
+        const uint t = Words(c.from).w[y * c.width + x];
+        px[i] = vec4(t & 0xFF, t >> 8 & 0xFF, t >> 16 & 0xFF, t >> 24);
+        same = same && px[i] == px[0];
+        alpha = min(alpha, px[i].a);
+    }
+    const uint n = gl_GlobalInvocationID.y * nx + gl_GlobalInvocationID.x;
+    if (c.what != 0) {
+        const uvec2 a = One((c.what & 0xFF) - 1);
+        const uint each = c.what >> 8 != 0 ? 4 : 2;
+        Words(c.to).w[n * each] = a.x;
+        Words(c.to).w[n * each + 1] = a.y;
+        if (each == 4) {
+            const uvec2 b = One((c.what >> 8) - 1);
+            Words(c.to).w[n * 4 + 2] = b.x;
+            Words(c.to).w[n * 4 + 3] = b.y;
+        }
+        return;
+    }
+    Six six;
+    vec4 lo, hi;
+    if (same) lo = hi = px[0]; else Line(vec4(1), lo, hi);
+    const bool opaque = alpha == 255;
+    six.lo = Seven(lo, opaque);
+    six.hi = Seven(hi, opaque);
+    Steps6(six);
+    if (!same) {
+        float w[16];
+        for (uint i = 0; i < 16; ++i) w[i] = float(kSteps16[six.index[i]]) / 64;
+        if (Fit(w, lo, hi)) {
+            Six again;
+            again.lo = Seven(lo, opaque);
+            again.hi = Seven(hi, opaque);
+            Steps6(again);
+            if (again.error < six.error) six = again;
+        }
+    }
+    Put6(six);
+    if (six.error > 16 * 6) { // (more than about one and a quarter in each component)
+        Five five;
+        five.error = six.error;
+        five.alone = 4;
+        for (uint k = opaque ? 0 : 3; ; k = k == 3 ? 0 : k + 1) { Try5(k, five); if (k == 2) break; }
+        if (five.alone < 4) Put5(five);
+    }
+    for (uint k = 0; k < 4; ++k) Words(c.to).w[n * 4 + k] = bits[k];
+}

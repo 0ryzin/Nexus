@@ -205,12 +205,14 @@ struct CachedSurface {
 };
 
 class Tiler;
+class Recoder;
 
 class SurfaceCache final : public DeviceHolder {
 public:
     explicit SurfaceCache(Device& dev) : dev_(dev), copier_(dev) {}
     SampleCopier& copier() { return copier_; }
     void set_budget(u64 b) { budget_ = b; }
+    u64 image_bytes() const { return image_bytes_; }
     ~SurfaceCache() override;
     SurfaceCache(const SurfaceCache&) = delete;
     SurfaceCache& operator=(const SurfaceCache&) = delete;
@@ -247,6 +249,7 @@ public:
     // `rows`: as InPlaceWrites::Add; targets in blocks stay as they are.
     std::string FlushPlace(const AddressSpace::Place& p, AddressSpace* as = nullptr, bool rows = false);
     Tiler* tiler = nullptr;
+    Recoder* recoder = nullptr; // for the textures
     std::function<void(const AddressSpace::Place&, bool write)> used_in_place; // told what the recorded work does there
     u64 TileAddress(AddressSpace& as, const CachedSurface& s); // for that; 0: through the host
     bool Tiled(const CachedSurface& s) const; // whether the tiler can move it

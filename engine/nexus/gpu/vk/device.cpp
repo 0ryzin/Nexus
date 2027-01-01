@@ -197,6 +197,7 @@ std::unique_ptr<Device> Device::Create(const DeviceOptions& opt, std::string& wh
     want.fragmentStoresAndAtomics = c.fragment_stores_and_atomics = h.fragmentStoresAndAtomics;
     want.vertexPipelineStoresAndAtomics = c.vertex_stores_and_atomics = h.vertexPipelineStoresAndAtomics;
     want.textureCompressionBC = c.texture_bc = h.textureCompressionBC;
+    c.recode = opt.recode;
     want.textureCompressionASTC_LDR = c.texture_astc_ldr = h.textureCompressionASTC_LDR;
     if (const char* off = std::getenv("NEXUS_VK_ASTC"); !opt.astc || (off && off[0] == '0')) c.texture_astc_ldr = false; // unpacked on the CPU, as for devices without
     want.textureCompressionETC2 = c.texture_etc2 = h.textureCompressionETC2;

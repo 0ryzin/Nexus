@@ -2,6 +2,7 @@
 // Textures and samplers of one draw or launch. Original NEXUS code; see textures.h. (Moved out of
 // renderer.cpp so that draws and compute launches share it.)
 #include "gpu/vk/textures.h"
+#include "gpu/vk/recoder.h"
 #include "gpu/vk/tiler.h"
 #include "common/quick_hash.h"
 
@@ -20,6 +21,7 @@ namespace {
 u64 LevelBytes(const TextureLevel& lv) { return (u64{lv.width_el} * lv.height_el * lv.depth * lv.element_bytes + 15) & ~u64{15}; }
 // What one level takes in the staging buffer: the guest's elements, or 32-bit floats for depth.
 u64 UploadBytes(const TexturePlan& p, const TextureLevel& lv) {
+    if (p.packed) return LevelBytes(lv); // (the blocks as they are: the graphics card does the rest)
     if (p.unpacked) return (u64{lv.width} * lv.height * lv.depth * p.unpacked + 15) & ~u64{15};
     if (p.depth || p.stencil) return (u64{lv.width_el} * lv.height_el * lv.depth * (p.stencil ? 1 : 4) + 15) & ~u64{15};
     return LevelBytes(lv);
@@ -33,8 +35,9 @@ VkImageAspectFlags WholeAspect(const TexturePlan& p) {
 VkImageAspectFlags Aspect(const TexturePlan& p) { return p.stencil && p.format != VK_FORMAT_R8_UINT ? VK_IMAGE_ASPECT_STENCIL_BIT : p.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT; }
 constexpr u64 kInPlaceBuffer = 4096; // (smaller ones are copied: nothing waits for them)
 // Texels that are the same bytes in the image and in guest memory, in rows of whole words (gpu/vk/tiler.h).
-bool Tileable(const TexturePlan& p) {
-    if (p.stencil || p.depth || p.unpacked || p.cell.samples() > 1) return false;
+bool Tileable(const TexturePlan& p, const Device& dev) {
+    if (p.stencil || p.unpacked || p.cell.samples() > 1) return false;
+    if (p.depth && (p.header.components != 0x2f || !dev.caps().depth_range_unrestricted || p.format != VK_FORMAT_D32_SFLOAT)) return false; // (others are converted)
     for (const TextureLevel& lv : p.layout.level)
         if (!Tiler::Fits(lv.width_el * lv.element_bytes, lv.block_linear ? 0 : lv.pitch) || (!lv.block_linear && lv.depth > 1)) return false;
     return true;
@@ -56,6 +59,7 @@ std::string TextureSet::Plan(const u32 tic[8], const u32 tsc[8], const shader::i
     if (std::string e = PlanTexture(tic, as_read, kind, dev_, t.plan); !e.empty()) return "texture " + e;
     if (!t.plan.left_out.empty()) t.notices.push_back(t.plan.left_out);
     if (t.plan.buffer) return {}; // no sampler: only fetched
+    if (surfaces_ && surfaces_->recoder && surfaces_->recoder->Ready()) t.plan.Pack(dev_);
     if (std::string e = PlanSampler(tsc, t.plan, dev_.caps(), t.sampling, t.notices); !e.empty()) return "sampler " + e;
     if (rect != (!t.plan.header.normalized_coords || DecodeTsc(tsc).force_unnormalized)) return "a texture whose coordinates (normalised or not) differ from what the shader was compiled for";
     if (t.sampling.info.minFilter == VK_FILTER_LINEAR || t.sampling.info.magFilter == VK_FILTER_LINEAR || t.sampling.info.mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR) {
@@ -141,7 +145,7 @@ std::string TextureSet::Add(const shader::CompiledShader& sh, VkShaderStageFlagB
 std::vector<u64> TextureCache::Key(u64 as_id, const TexturePlan& p) {
     const TextureHeader& h = p.header;
     const TextureLayout& l = p.layout;
-    std::vector<u64> k = {as_id, h.address, static_cast<u64>(p.format), static_cast<u64>(p.image_type), u64{p.cube}, u64{p.depth}, h.components,
+    std::vector<u64> k = {as_id, h.address, static_cast<u64>(p.format) | u64{p.packed} << 32, static_cast<u64>(p.image_type), u64{p.cube}, u64{p.depth}, h.components,
                           h.pitch, h.block_width_log2, h.block_height_log2, h.block_depth_log2, h.tile_width_in_gobs, u64{h.gob3d},
                           l.levels, l.layers, l.layer_stride, l.total_bytes, u64{p.stencil}, p.cell.x_log2, p.cell.y_log2};
     for (u32 i = 0; i < l.levels; ++i) {
@@ -157,15 +161,18 @@ TextureCache::Entry* TextureCache::Find(const std::vector<u64>& key) {
 }
 
 TextureCache::Entry* TextureCache::Insert(std::vector<u64> key, u64 tick) {
-    while (bytes_ > budget_) { // the least recently used entry not in use by this operation
-        auto victim = entries_.end();
-        for (auto it = entries_.begin(); it != entries_.end(); ++it)
-            if (it->second.last_use != tick && (victim == entries_.end() || it->second.last_use < victim->second.last_use)) victim = it;
-        if (victim == entries_.end()) break;
-        Release(victim->second);
-        entries_.erase(victim);
-        ++era_;
-        ++evictions;
+    if (bytes_ > budget_) { // those that were not used for longest, and not by this operation: several at once, for they are looked for among thousands
+        std::vector<std::pair<u64, std::map<std::vector<u64>, Entry>::iterator>> old;
+        for (auto it = entries_.begin(); it != entries_.end(); ++it) if (it->second.last_use != tick) old.push_back({it->second.last_use, it});
+        std::sort(old.begin(), old.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        const VkDeviceSize keep = budget_ - budget_ / 32;
+        for (const auto& [use, it] : old) {
+            if (bytes_ <= keep) break;
+            Release(it->second);
+            entries_.erase(it);
+            ++era_;
+            ++evictions;
+        }
     }
     Entry& e = entries_[key];
     e.key = std::move(key);
@@ -492,6 +499,7 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
             auto over = surfaces_->DirtyOver(at);
             if (std::any_of(over.begin(), over.end(), [](const CachedSurface* s) { return s->raw; })) { // what programs wrote into the graphics card's memory
                 if (std::all_of(over.begin(), over.end(), [](const CachedSurface* s) { return s->raw; })) over.clear();
+                else if (Tileable(p, dev_)) over.clear(); // (images beside it, a picture and its smaller levels for example: each part from where it is, below)
                 else {
                     if (std::string e = surfaces_->FlushPlace(at, &as); !e.empty()) return e; // (images beside it: all of it from guest memory)
                     over.clear();
@@ -529,7 +537,7 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
             if (sources.empty() && p.depth) { t.Own().format = VK_FORMAT_D32_SFLOAT; t.key = TextureCache::Key(as_id_, t.plan()); e = cache_->Find(t.key); }
         }
         const bool over_pieces = !at && !pieces.empty() && std::any_of(pieces.begin(), pieces.end(), [&](const auto& q) { return !surfaces_->DirtyOver(q).empty(); });
-        if (cache_ && (at ? surfaces_->in_place.Near(at) || !surfaces_->DirtyOver(at).empty() : over_pieces) && sources.empty() && !known && Tileable(p)) {
+        if (cache_ && (at ? surfaces_->in_place.Near(at) || !surfaces_->DirtyOver(at).empty() : over_pieces) && sources.empty() && !known && Tileable(p, dev_)) {
             // a program wrote it, or a target of another shape is over it: from there, on the device
             VkDeviceSize n = 0;
             for (u32 i = 0; i < l.levels; ++i) n += UploadBytes(p, l.level[i]) * l.layers;
@@ -655,13 +663,14 @@ std::string TextureSet::Create(AddressSpace& as, std::map<std::vector<u32>, VkSa
                 u8* o = out;
                 if (!p.stencil && !p.depth) { // the elements as they are, or compressed blocks unpacked
                     const u32 row = lv.width_el * lv.element_bytes;
-                    std::vector<u8> blocks(p.unpacked ? u64{row} * lv.height_el : 0);
+                    const bool unpack = p.unpacked && !p.packed;
+                    std::vector<u8> blocks(unpack ? u64{row} * lv.height_el : 0);
                     for (u32 z = 0; z < lv.depth; ++z) {
-                        u8* to = p.unpacked ? blocks.data() : o;
+                        u8* to = unpack ? blocks.data() : o;
                         if (lv.block_linear) UnpackSlice(in, lv.bl, z, row, lv.height_el, to);
                         else for (u32 y = 0; y < lv.height_el; ++y) std::memcpy(to + u64{y} * row, in + lv.Offset(0, y, z), row);
-                        if (p.unpacked) p.Unpack(to, lv.width, lv.height, o);
-                        o += p.unpacked ? u64{lv.width} * lv.height * p.unpacked : u64{row} * lv.height_el;
+                        if (unpack) p.Unpack(to, lv.width, lv.height, o);
+                        o += unpack ? u64{lv.width} * lv.height * p.unpacked : u64{row} * lv.height_el;
                     }
                     out += UploadBytes(p, lv);
                     continue;
@@ -740,6 +749,24 @@ std::string TextureSet::RecordUpload(VkCommandBuffer cmd, VkPipelineStageFlags d
         }
         surfaces_->tiler->Record(cmd, parts, false);
     }
+    // ASTC that becomes BC7: all of it in one go, before the copies
+    std::vector<Recoder::Part> recode;
+    VkDeviceSize recoded = 0;
+    VkBuffer recoded_in = VK_NULL_HANDLE;
+    for (Tex& t : texs_) {
+        const TexturePlan& p = t.plan();
+        if (!t.upload || !p.packed) continue;
+        t.packed_at = recoded;
+        u64 from = staging_.address + t.staging_offset; // (an address of its own bytes)
+        for (u32 k = 0; k < p.layout.layers; ++k)
+            for (const TextureLevel& lv : p.layout.level) {
+                recode.push_back({from, recoded, lv.width, lv.height, p.storage.block_w, p.storage.block_h, p.header.srgb, p.packed - 1});
+                recoded += (Recoder::Bytes(recode.back()) + 15) & ~VkDeviceSize{15};
+                from += UploadBytes(p, lv);
+            }
+    }
+    if (!recode.empty())
+        if (std::string e = surfaces_->recoder->Record(cmd, recode, recoded, recoded_in); !e.empty()) return e;
     for (Tex& t : texs_) {
         if (!t.upload) continue;
         const TextureLayout& l = t.plan().layout;
@@ -757,7 +784,8 @@ std::string TextureSet::RecordUpload(VkCommandBuffer cmd, VkPipelineStageFlags d
         f.vkCmdPipelineBarrier(cmd, t.initialised || ms ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
                                nullptr, 0, nullptr, 1, &b);
         std::vector<VkBufferImageCopy> regions;
-        VkDeviceSize off = (t.device_address ? 0 : staging_.offset) + t.staging_offset;
+        const bool packed = t.plan().packed != 0;
+        VkDeviceSize off = packed ? t.packed_at : (t.device_address ? 0 : staging_.offset) + t.staging_offset;
         for (u32 k = 0; k < l.layers; ++k)
             for (u32 i = 0; i < l.levels; ++i) {
                 const TextureLevel& lv = l.level[i];
@@ -766,9 +794,13 @@ std::string TextureSet::RecordUpload(VkCommandBuffer cmd, VkPipelineStageFlags d
                 c.imageSubresource = {Aspect(t.plan()), i, k, 1};
                 c.imageExtent = {lv.width, lv.height, lv.depth};
                 regions.push_back(c);
-                off += UploadBytes(t.plan(), lv);
+                Recoder::Part as;
+                as.width = lv.width;
+                as.height = lv.height;
+                as.what = packed ? t.plan().packed - 1 : 0;
+                off += packed ? (Recoder::Bytes(as) + 15) & ~VkDeviceSize{15} : UploadBytes(t.plan(), lv);
             }
-        f.vkCmdCopyBufferToImage(cmd, t.device_address ? scratch : staging_.buffer, b.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<u32>(regions.size()), regions.data());
+        f.vkCmdCopyBufferToImage(cmd, packed ? recoded_in : t.device_address ? scratch : staging_.buffer, b.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<u32>(regions.size()), regions.data());
         if (ms) {
             const VkImageLayout read = t.plan().depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             const VkImageLayout at = t.plan().depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;

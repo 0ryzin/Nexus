@@ -176,7 +176,7 @@ private:
         ImageMemory memory;
         VkImageView view = VK_NULL_HANDLE;
         VkSampler sampler = VK_NULL_HANDLE;
-        VkDeviceSize staging_offset = 0;
+        VkDeviceSize staging_offset = 0, packed_at = 0; // (`packed_at`: in the recoder's buffer)
         std::vector<u64> parts; // with device_address: where each level of each layer is for the device
         u64 device_address = 0; // the upload comes from guest memory in place (Tiler::Address); staging_offset is in its scratch buffer
         AddressSpace::Place place;

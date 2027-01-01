@@ -33,6 +33,7 @@
 #include "gpu/vk/stream_cache.h"
 #include "gpu/vk/textures.h"
 #include "gpu/vk/texture_pool.h"
+#include "gpu/vk/recoder.h"
 #include "gpu/vk/rect_mover.h"
 #include "gpu/vk/tiler.h"
 #include "gpu/vk/scene_log.h"
@@ -48,6 +49,7 @@ public:
         surfaces_.pending = [this](const AddressSpace& as, u64 lo, u64 hi) { return dev_.busy() && counters_.Pending(as, lo, hi); };
         surfaces_.on_dirty = counters_.on_waiting = [this] { ++changes; };
         surfaces_.tiler = &tiler_;
+        surfaces_.recoder = &recoder_;
         surfaces_.used_in_place = [this](const AddressSpace::Place& at, bool write) {
             if (!batch_in_place_) uses_.Clear();
             batch_in_place_ = true;
@@ -61,6 +63,7 @@ public:
     bool CopyBytes(u64 from, u64 to, u64 size, AddressSpace& as) override;
     u64 byte_copies() const { return byte_copies_; }
     const TexturePool* texture_pool() const { return pool_.get(); }
+    u64 recoded() const { return recoder_.recoded; } // levels of textures made into BC
     bool LatestPicture(AddressSpace& as, BlitSurface& b, u64 other_than) override { return surfaces_.Latest(as, b, other_than); }
     u64 blits() const { return blits_; }
     std::string Dispatch(const ComputeCall& call, AddressSpace& as) override;
@@ -218,6 +221,7 @@ private:
     GuestMemoryView view_;
     Tiler tiler_{dev_, view_};
     RectMover mover_{dev_};
+    Recoder recoder_{dev_};
     u64 rect_moves_ = 0;
     u32 small_moves_ = 0; // since the last submission, of a few words
     SceneLog scene_{dev_};

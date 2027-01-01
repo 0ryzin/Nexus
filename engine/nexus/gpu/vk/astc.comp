@@ -1,0 +1,349 @@
+#version 460
+// SPDX-License-Identifier: GPL-3.0-or-later
+// ASTC blocks to texels of four bytes, by the graphics card: what gpu/astc.cpp does, step for step (that file says where the facts
+// are from: the Khronos Data Format Specification), one block for each thread. The results are the same to the last bit
+// (tests/test_vk_recoder.cpp). Original NEXUS code.
+// astc_spv.inc is this file: glslangValidator -V --target-env vulkan1.2 astc.comp --vn kAstcSpv -o astc_spv.inc
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[]; };
+layout(push_constant) uniform Plan {
+    uint64_t from, to; // blocks in rows; texels in rows
+    uint width, height, block; // texels; a block's width and height << 8
+    uint srgb;
+} c;
+
+// ---- ranges: levels, bits, trits, quints, packed ----
+const uint kBits[21]   = uint[](1, 0, 2, 0, 1, 3, 1, 2, 4, 2, 3, 5, 3, 4, 6, 4, 5, 7, 5, 6, 8);
+const uint kKind[21]   = uint[](0, 1, 0, 2, 1, 0, 2, 1, 0, 2, 1, 0, 2, 1, 0, 2, 1, 0, 2, 1, 0); // 1: a trit, 2: a quint
+uint SequenceBits(uint r, uint n) { return n * kBits[r] + (kKind[r] == 1 ? (8 * n + 4) / 5 : 0) + (kKind[r] == 2 ? (7 * n + 2) / 3 : 0); }
+
+uvec4 source;            // the 128 bits that are read
+uint at_, end_;          // from here; zeros from there on
+uint seq[80];            // digit << bits | bits
+
+uint Get(uint at, uint n) {
+    if (n == 0 || at >= 128) return 0;
+    const uint i = at >> 5, s = at & 31;
+    uint v = source[i] >> s;
+    if (s != 0 && i < 3) v |= source[i + 1] << (32 - s);
+    return v & ((1u << n) - 1);
+}
+uint Take(uint n) {
+    uint v = Get(at_, n);
+    if (at_ + n > end_) v &= at_ >= end_ ? 0 : (1u << (end_ - at_)) - 1;
+    at_ += n;
+    return v;
+}
+void ReadSequence(uint r, uint n) {
+    const uint bits = kBits[r];
+    if (kKind[r] == 1) {
+        for (uint i = 0; i < n; i += 5) {
+            uint low[5], t;
+            low[0] = Take(bits); t = Take(2);
+            low[1] = Take(bits); t |= Take(2) << 2;
+            low[2] = Take(bits); t |= Take(1) << 4;
+            low[3] = Take(bits); t |= Take(2) << 5;
+            low[4] = Take(bits); t |= Take(1) << 7;
+            uint d[5], k;
+            if ((t >> 2 & 7) == 7) { k = (t >> 5) << 2 | (t & 3); d[4] = d[3] = 2; }
+            else {
+                k = t & 31;
+                if ((t >> 5 & 3) == 3) { d[4] = 2; d[3] = t >> 7 & 1; }
+                else { d[4] = t >> 7 & 1; d[3] = t >> 5 & 3; }
+            }
+            const uint k0 = k & 1, k1 = k >> 1 & 1, k2 = k >> 2 & 1, k3 = k >> 3 & 1, k4 = k >> 4 & 1;
+            if ((k & 3) == 3) { d[2] = 2; d[1] = k4; d[0] = k3 << 1 | (k2 & ~k3 & 1); }
+            else if ((k >> 2 & 3) == 3) { d[2] = 2; d[1] = 2; d[0] = k & 3; }
+            else { d[2] = k4; d[1] = k >> 2 & 3; d[0] = k1 << 1 | (k0 & ~k1 & 1); }
+            for (uint j = 0; j < 5; ++j) seq[i + j] = d[j] << bits | low[j];
+        }
+    } else if (kKind[r] == 2) {
+        for (uint i = 0; i < n; i += 3) {
+            uint low[3], q;
+            low[0] = Take(bits); q = Take(3);
+            low[1] = Take(bits); q |= Take(2) << 3;
+            low[2] = Take(bits); q |= Take(2) << 5;
+            uint d[3];
+            if ((q >> 1 & 3) == 3 && (q >> 5 & 3) == 0) {
+                const uint z = ~q & 1;
+                d[2] = (q & 1) << 2 | (q >> 4 & z) << 1 | (q >> 3 & z);
+                d[1] = d[0] = 4;
+            } else {
+                uint k;
+                if ((q >> 1 & 3) == 3) { d[2] = 4; k = (q >> 3 & 3) << 3 | (~(q >> 5) & 3) << 1 | (q & 1); }
+                else { d[2] = q >> 5 & 3; k = q & 31; }
+                if ((k & 7) == 5) { d[1] = 4; d[0] = k >> 3; }
+                else { d[1] = k >> 3; d[0] = k & 7; }
+            }
+            for (uint j = 0; j < 3; ++j) seq[i + j] = d[j] << bits | low[j];
+        }
+    } else {
+        for (uint i = 0; i < n; ++i) seq[i] = Take(bits);
+    }
+}
+
+// ---- unquantisation ----
+uint Replicate(uint v, uint bits, int to) {
+    uint o = 0;
+    for (int at = to - int(bits); ; at -= int(bits)) {
+        o |= at >= 0 ? v << at : v >> -at;
+        if (at <= 0) return o;
+    }
+}
+uint ColourValue(uint r, uint value) { // to 0..255
+    const uint bits = kBits[r], low = value & ((1u << bits) - 1), digit = value >> bits;
+    if (kKind[r] == 0) return Replicate(low, bits, 8);
+    const uint a = (low & 1) != 0 ? 0x1FF : 0, x = low >> 1;
+    uint b = 0, k;
+    if (kKind[r] == 1) {
+        switch (bits) {
+        case 1: k = 204; break;
+        case 2: k = 93; b = (x & 1) * 0x116; break;
+        case 3: k = 44; b = x << 7 | x << 2 | x; break;
+        case 4: k = 22; b = x << 6 | x; break;
+        case 5: k = 11; b = x << 5 | x >> 2; break;
+        default: k = 5; b = x << 4 | x >> 4; break;
+        }
+    } else {
+        switch (bits) {
+        case 1: k = 113; break;
+        case 2: k = 54; b = (x & 1) * 0x10C; break;
+        case 3: k = 26; b = x << 7 | x << 1 | x >> 1; break;
+        case 4: k = 13; b = x << 6 | x >> 1; break;
+        default: k = 6; b = x << 5 | x >> 3; break;
+        }
+    }
+    const uint t = (digit * k + b) ^ a;
+    return ((a & 0x80) | t >> 2) & 0xFF;
+}
+uint WeightValue(uint r, uint value) { // to 0..64
+    const uint bits = kBits[r], low = value & ((1u << bits) - 1), digit = value >> bits;
+    uint w;
+    if (kKind[r] == 0) w = Replicate(low, bits, 6);
+    else if (bits == 0) w = kKind[r] == 1 ? (digit == 0 ? 0 : digit == 1 ? 32 : 63) : (digit == 0 ? 0 : digit == 1 ? 16 : digit == 2 ? 32 : digit == 3 ? 47 : 63);
+    else {
+        const uint a = (low & 1) != 0 ? 0x7F : 0, x = low >> 1;
+        uint b = 0, k;
+        if (kKind[r] == 1) {
+            k = bits == 1 ? 50 : bits == 2 ? 23 : 11;
+            if (bits == 2) b = x * 0x45;
+            else if (bits == 3) b = x << 5 | x;
+        } else {
+            k = bits == 1 ? 28 : 13;
+            if (bits == 2) b = x * 0x42;
+        }
+        const uint t = (digit * k + b) ^ a;
+        w = (a & 0x20) | t >> 2;
+    }
+    return w > 32 ? w + 1 : w;
+}
+
+// ---- block modes: width, height, range, two planes ----
+uvec4 ReadMode(uint m) { // width 0: reserved
+    uvec4 o = uvec4(0);
+    uint r = m >> 4 & 1, high = m >> 9 & 1;
+    const uint a = m >> 5 & 3;
+    o.w = m >> 10 & 1;
+    if ((m & 3) != 0) {
+        r |= (m & 3) << 1;
+        const uint b = m >> 7 & 3;
+        switch (m >> 2 & 3) {
+        case 0: o.xy = uvec2(b + 4, a + 2); break;
+        case 1: o.xy = uvec2(b + 8, a + 2); break;
+        case 2: o.xy = uvec2(a + 2, b + 8); break;
+        default: o.xy = (b & 2) != 0 ? uvec2((b & 1) + 2, a + 2) : uvec2(a + 2, (b & 1) + 6); break;
+        }
+    } else {
+        if ((m & 0xC) == 0) return uvec4(0);
+        r |= (m >> 2 & 3) << 1;
+        switch (m >> 7 & 3) {
+        case 0: o.xy = uvec2(12, a + 2); break;
+        case 1: o.xy = uvec2(a + 2, 12); break;
+        case 2: o.xy = uvec2(a + 6, (m >> 9 & 3) + 6); o.w = high = 0; break;
+        default:
+            if (a == 0) o.xy = uvec2(6, 10);
+            else if (a == 1) o.xy = uvec2(10, 6);
+            else return uvec4(0);
+            break;
+        }
+    }
+    if (r < 2) return uvec4(0);
+    o.z = r - 2 + (high != 0 ? 6 : 0);
+    return o;
+}
+
+// ---- partitions ----
+uint Hash(uint p) {
+    p ^= p >> 15; p -= p << 17; p += p << 7; p += p << 4; p ^= p >> 5;
+    p += p << 16; p ^= p >> 7; p ^= p >> 3; p ^= p << 6; p ^= p >> 17;
+    return p;
+}
+
+// ---- colour endpoints ----
+int v[26];
+ivec4 ends[4][2];
+void TransferSigned(int offset, int base) {
+    v[base] = v[base] >> 1 | (v[offset] & 0x80);
+    v[offset] = v[offset] >> 1 & 0x3F;
+    if ((v[offset] & 0x20) != 0) v[offset] -= 0x40;
+}
+ivec4 Contracted(ivec4 x) { return ivec4((x.r + x.b) >> 1, (x.g + x.b) >> 1, x.b, x.a); }
+bool ReadEndpoints(uint mode, int i, uint k) { // from v[i] on; false: an HDR mode
+    ivec4 a, b;
+    switch (mode) {
+    case 0: a = ivec4(ivec3(v[i]), 255); b = ivec4(ivec3(v[i + 1]), 255); break;
+    case 1: {
+        const int l0 = v[i] >> 2 | (v[i + 1] & 0xC0), l1 = l0 + (v[i + 1] & 0x3F);
+        a = ivec4(ivec3(l0), 255); b = ivec4(ivec3(l1), 255);
+        break;
+    }
+    case 4: a = ivec4(ivec3(v[i]), v[i + 2]); b = ivec4(ivec3(v[i + 1]), v[i + 3]); break;
+    case 5:
+        TransferSigned(i + 1, i);
+        TransferSigned(i + 3, i + 2);
+        a = ivec4(ivec3(v[i]), v[i + 2]); b = ivec4(ivec3(v[i] + v[i + 1]), v[i + 2] + v[i + 3]);
+        break;
+    case 6: case 10:
+        b = ivec4(v[i], v[i + 1], v[i + 2], mode == 10 ? v[i + 5] : 255);
+        a = ivec4(b.rgb * v[i + 3] >> 8, mode == 10 ? v[i + 4] : 255);
+        break;
+    case 8: case 12: {
+        a = ivec4(v[i], v[i + 2], v[i + 4], mode == 12 ? v[i + 6] : 255);
+        b = ivec4(v[i + 1], v[i + 3], v[i + 5], mode == 12 ? v[i + 7] : 255);
+        if (b.r + b.g + b.b < a.r + a.g + a.b) { const ivec4 t = Contracted(b); b = Contracted(a); a = t; }
+        break;
+    }
+    case 9: case 13: {
+        for (int j = 0; j < (mode == 13 ? 4 : 3); ++j) TransferSigned(i + 2 * j + 1, i + 2 * j);
+        a = ivec4(v[i], v[i + 2], v[i + 4], mode == 13 ? v[i + 6] : 255);
+        b = ivec4(a.rgb + ivec3(v[i + 1], v[i + 3], v[i + 5]), mode == 13 ? v[i + 6] + v[i + 7] : 255);
+        if (v[i + 1] + v[i + 3] + v[i + 5] < 0) { const ivec4 t = Contracted(b); b = Contracted(a); a = t; }
+        break;
+    }
+    default: return false;
+    }
+    ends[k][0] = clamp(a, ivec4(0), ivec4(255));
+    ends[k][1] = clamp(b, ivec4(0), ivec4(255));
+    return true;
+}
+
+uint grid[2 * 80];
+uvec2 origin; // of the block
+uint bw, bh;
+void Fill(uint texel) {
+    for (uint y = 0; y < bh && origin.y + y < c.height; ++y)
+        for (uint x = 0; x < bw && origin.x + x < c.width; ++x) Words(c.to).w[(origin.y + y) * c.width + origin.x + x] = texel;
+}
+const uint kError = 0xFFFF00FF;
+
+void main() {
+    bw = c.block & 0xFF;
+    bh = c.block >> 8;
+    const uint nx = (c.width + bw - 1) / bw, ny = (c.height + bh - 1) / bh;
+    if (gl_GlobalInvocationID.x >= nx || gl_GlobalInvocationID.y >= ny) return;
+    origin = gl_GlobalInvocationID.xy * uvec2(bw, bh);
+    const uint word = (gl_GlobalInvocationID.y * nx + gl_GlobalInvocationID.x) * 4;
+    const uvec4 b = uvec4(Words(c.from).w[word], Words(c.from).w[word + 1], Words(c.from).w[word + 2], Words(c.from).w[word + 3]);
+    source = b;
+    const uint mode_bits = b.x & 0x7FF;
+    if ((mode_bits & 0x1FF) == 0x1FC) { // one colour
+        if ((mode_bits & 0x200) != 0 || Get(10, 2) != 3) { Fill(kError); return; }
+        const uint s0 = Get(12, 13), s1 = Get(25, 13), t0 = Get(38, 13), t1 = Get(51, 13);
+        if ((s0 & s1 & t0 & t1) != 0x1FFF && (s0 >= s1 || t0 >= t1)) { Fill(kError); return; }
+        Fill((b.z >> 8 & 0xFF) | (b.z >> 24) << 8 | (b.w >> 8 & 0xFF) << 16 | (b.w >> 24) << 24);
+        return;
+    }
+    const uvec4 m = ReadMode(mode_bits);
+    const uint planes = m.w != 0 ? 2 : 1, weights = m.x * m.y * planes;
+    if (m.x == 0 || m.x > bw || m.y > bh || weights > 64) { Fill(kError); return; }
+    const uint weight_bits = SequenceBits(m.z, weights);
+    if (weight_bits < 24 || weight_bits > 96) { Fill(kError); return; }
+    const uint parts = Get(11, 2) + 1;
+    if (parts == 4 && m.w != 0) { Fill(kError); return; }
+    uint below = 128 - weight_bits, start = 17, values = 0;
+    uint modes[4];
+    if (parts == 1) modes[0] = Get(13, 4);
+    else {
+        start = 29;
+        const uint low = Get(23, 6);
+        if ((low & 3) == 0) for (uint k = 0; k < parts; ++k) modes[k] = low >> 2;
+        else {
+            const uint extra = 3 * parts - 4;
+            below -= extra;
+            const uint all = low >> 2 | Get(below, extra) << 4;
+            for (uint k = 0; k < parts; ++k) modes[k] = ((low & 3) - 1 + (all >> k & 1)) << 2 | (all >> (parts + 2 * k) & 3);
+        }
+    }
+    uint second = 4;
+    if (m.w != 0) { below -= 2; second = Get(below, 2); }
+    for (uint k = 0; k < parts; ++k) values += (modes[k] / 4 + 1) * 2;
+    if (values > 18 || below <= start) { Fill(kError); return; }
+    uint cr = 20;
+    while (cr > 4 && SequenceBits(cr, values) > below - start) --cr;
+    if (SequenceBits(cr, values) > below - start) { Fill(kError); return; }
+    at_ = start;
+    end_ = start + SequenceBits(cr, values);
+    ReadSequence(cr, values);
+    for (uint k = 0; k < 26; ++k) v[k] = k < values ? int(ColourValue(cr, seq[k])) : 0;
+    bool hdr[4] = bool[](false, false, false, false);
+    for (uint k = 0, i = 0; k < parts; ++k) { hdr[k] = !ReadEndpoints(modes[k], int(i), k); i += (modes[k] / 4 + 1) * 2; }
+    if (hdr[0] && parts == 1) { Fill(kError); return; }
+    ivec4 first[4], slope[4];
+    for (uint k = 0; k < parts; ++k) {
+        const ivec4 a = ends[k][0] << 8 | (c.srgb != 0 ? ivec4(0x80) : ends[k][0]), e = ends[k][1] << 8 | (c.srgb != 0 ? ivec4(0x80) : ends[k][1]);
+        first[k] = a * 64 + 32;
+        slope[k] = e - a;
+    }
+    source = uvec4(bitfieldReverse(b.w), bitfieldReverse(b.z), bitfieldReverse(b.y), bitfieldReverse(b.x));
+    at_ = 0;
+    end_ = weight_bits;
+    ReadSequence(m.z, weights);
+    for (uint k = 0; k < 16; ++k) grid[weights / planes + k] = grid[80 + weights / planes + k] = 0;
+    for (uint k = 0; k < weights; ++k) grid[planes == 1 ? k : (k & 1) * 80 + (k >> 1)] = WeightValue(m.z, seq[k]);
+    const bool whole = m.x == bw && m.y == bh;
+    const uint ds = (1024 + bw / 2) / (bw - 1), dt = (1024 + bh / 2) / (bh - 1);
+    // partitions: the largest of up to four linear functions modulo 64
+    uvec4 dx = uvec4(0), dy = uvec4(0), base = uvec4(0);
+    if (parts > 1) {
+        source = b;
+        const uint seed = Get(13, 10), h = Hash(seed + (parts - 1) * 1024), small = bw * bh < 31 ? 1 : 0;
+        const uint odd = (seed & 2) != 0 ? 4 : 5, other = parts == 3 ? 6 : 5;
+        const uint s1 = (seed & 1) != 0 ? odd : other, s2 = (seed & 1) != 0 ? other : odd;
+        for (uint k = 0; k < parts; ++k) {
+            const uint x = h >> (8 * k) & 15, y = h >> (8 * k + 4) & 15;
+            dx[k] = x * x >> s1 << small;
+            dy[k] = y * y >> s2 << small;
+            base[k] = h >> (14 - 4 * k);
+        }
+    }
+    for (uint y = 0; y < bh && origin.y + y < c.height; ++y) {
+        const uint gt = (dt * y * (m.y - 1) + 32) >> 6, jt = gt >> 4, ft = gt & 15;
+        for (uint x = 0; x < bw && origin.x + x < c.width; ++x) {
+            uint part = 0;
+            if (parts > 1) {
+                const uvec4 f = (dx * x + dy * y + base) & 63;
+                for (uint k = 1; k < parts; ++k) if (f[k] > f[part]) part = k;
+            }
+            uint texel = kError;
+            if (!hdr[part]) {
+                uint wt[2];
+                if (whole) { wt[0] = grid[y * bw + x]; wt[1] = grid[80 + y * bw + x]; }
+                else {
+                    const uint gs = (ds * x * (m.x - 1) + 32) >> 6, fs = gs & 15, at = (gs >> 4) + jt * m.x;
+                    const uint w11 = (fs * ft + 8) >> 4, w10 = ft - w11, w01 = fs - w11, w00 = 16 - fs - ft + w11;
+                    for (uint p = 0; p < planes; ++p) {
+                        const uint g = p * 80 + at;
+                        wt[p] = (grid[g] * w00 + grid[g + 1] * w01 + grid[g + m.x] * w10 + grid[g + m.x + 1] * w11 + 8) >> 4;
+                    }
+                }
+                ivec4 i = ivec4(wt[0]);
+                if (second < 4) i[second] = int(wt[1]);
+                const uvec4 t = uvec4((first[part] + slope[part] * i) >> 14);
+                texel = t.r | t.g << 8 | t.b << 16 | t.a << 24;
+            }
+            Words(c.to).w[(origin.y + y) * c.width + origin.x + x] = texel;
+        }
+    }
+}

@@ -63,6 +63,7 @@ struct Capabilities {
     bool rounds_depth24 = true; // 24-bit depth is kept as such (AMD's own driver offers it on hardware that has none: Lichii)
     bool gather_nudge = false, wide_lanes = false, direct_images = false, texture_pool = false; // of shader::StageInterface
     bool robust_buffers = false; // what lies past a bound buffer's end reads as nothing
+    bool recode = true; // DeviceOptions
     bool texture_bc = false, texture_astc_ldr = false, texture_etc2 = false, mirror_clamp_to_edge = false;
     // float controls (Vulkan 1.2)
     bool denorm_preserve32 = false, denorm_flush32 = false, signed_zero_inf_nan32 = false;
@@ -83,6 +84,7 @@ struct DeviceOptions {
     bool bare = false;         // as a device without the features that NEXUS can do nearly without (NEXUS_VK_BARE=1; VulkanRenderer::notices)
     bool odd_formats = true;   // false: the texture formats that some devices lack are unpacked (NEXUS_VK_ODD_FORMATS=0)
     bool etc2 = true;          // the same for ETC2 (NEXUS_VK_ETC2=0)
+    bool recode = true;        // textures that the device lacks are made into BC by it (gpu/vk/recoder.h); false: unpacked by the processor
     bool astc = true;          // use the device's ASTC support when present (NEXUS_VK_ASTC=0 turns it off: textures are unpacked)
     bool host_import = true;   // use VK_EXT_external_memory_host when present (NEXUS_VK_HOST_IMPORT=0 turns it off)
     // Presentation (gpu/vk/presenter.h): these instance extensions (VK_KHR_surface and the window
