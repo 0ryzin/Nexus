@@ -1225,6 +1225,17 @@ void SurfaceCache::Trim() {
 std::string SurfaceSet::Acquire(AddressSpace& as, VkRenderPass render_pass) {
     cache_.BeginOperation();
     color_surfaces_.clear();
+    if (const SurfaceCache::Last& l = cache_.last; cache_.StillThere(l) && l.pass == render_pass && l.as_id == as.id() && l.has_depth == has_depth && l.cell == cell && l.width == width && l.height == height &&
+        l.layers == layers && l.selected == first_layer && l.count == layer_count && l.colors == colors && (!has_depth || l.depth == depth)) {
+        color_surfaces_ = l.color_surfaces;
+        depth_surface_ = l.depth_surface;
+        for (CachedSurface* s : color_surfaces_) { s->upload = false; s->device_address = 0; cache_.UsedAgain(s); }
+        if (depth_surface_) { depth_surface_->upload = false; depth_surface_->device_address = 0; cache_.UsedAgain(depth_surface_); }
+        first_layer = l.first_layer;
+        framebuffer = l.framebuffer;
+        return {};
+    }
+    const u32 selected = first_layer;
     std::vector<ColorSurface> whole = colors;
     if (!has_depth && layers == 1 && !colors.empty() && cell.samples() == 1) { // slices of volumes: the same one of each
         std::vector<u32> slice(whole.size(), ~0u);
@@ -1298,7 +1309,10 @@ std::string SurfaceSet::Acquire(AddressSpace& as, VkRenderPass render_pass) {
         uploaded_bytes = bytes;
     }
     uploaded_bytes += scratch_bytes_;
-    return cache_.Framebuffer(render_pass, all, width, height, first_layer, layer_count, framebuffer);
+    if (std::string e = cache_.Framebuffer(render_pass, all, width, height, first_layer, layer_count, framebuffer); !e.empty()) return e;
+    if (std::all_of(all.begin(), all.end(), [](const CachedSurface* s) { return s->dirty; }))
+        cache_.Remember({as.id(), 0, render_pass, colors, depth, has_depth, cell, width, height, layers, selected, layer_count, color_surfaces_, depth_surface_, first_layer, framebuffer});
+    return {};
 }
 
 std::string SurfaceSet::RecordUpload(VkCommandBuffer cmd) {

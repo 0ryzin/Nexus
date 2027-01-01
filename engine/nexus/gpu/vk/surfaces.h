@@ -51,6 +51,7 @@ struct SurfaceLayers {
     bool volume = false;
     u32 first_slice = 0;
     u32 chunks() const { return volume ? 1 : count; } // separate guest ranges
+    bool operator==(const SurfaceLayers&) const = default;
 };
 
 struct ColorSurface {
@@ -66,6 +67,7 @@ struct ColorSurface {
     BlockLinear bl;
     SurfaceLayers layers;
     u64 ChunkBytes() const { return pitch ? u64{pitch_bytes} * height : bl.used(); }
+    bool operator==(const ColorSurface&) const = default;
 };
 
 // Depth formats: the guest packs depth and stencil in one word; Vulkan keeps them as two aspects.
@@ -91,6 +93,7 @@ struct DepthSurface {
     BlockLinear bl;
     SurfaceLayers layers;
     u64 ChunkBytes() const { return bl.used(); }
+    bool operator==(const DepthSurface&) const = default;
 };
 
 // Guest memory that programs may have written in place (storage buffers and images), which nothing else
@@ -373,6 +376,23 @@ private:
     u64 became_dirty_ = 0; // how often one did
     u64 left_ = 0;         // how often one was cleaned or went
 public:
+    // The targets that the last operation drew to. The next one with the same has them at once, while all of them are newer than the memory.
+    struct Last {
+        u64 as_id = 0, left = 0;
+        VkRenderPass pass = VK_NULL_HANDLE;
+        std::vector<ColorSurface> colors;
+        DepthSurface depth;
+        bool has_depth = false;
+        SampleCell cell;
+        u32 width = 0, height = 0, layers = 0, selected = 0, count = 0;
+        std::vector<CachedSurface*> color_surfaces;
+        CachedSurface* depth_surface = nullptr;
+        u32 first_layer = 0;
+        VkFramebuffer framebuffer = VK_NULL_HANDLE;
+    } last;
+    bool StillThere(const Last& l) const { return l.pass && l.left == left_; }
+    void Remember(Last&& l) { l.left = left_; last = std::move(l); }
+    void UsedAgain(CachedSurface* s) { s->last_use = serial_; ++stats_.reused; }
     // `f` with every dirty surface over `p`, until it says false; whether it never did. (DirtyOver without a list.)
     template <typename F> bool EachDirtyOver(const AddressSpace::Place& p, F&& f) const {
         if (!MaybeDirty(p)) return true;

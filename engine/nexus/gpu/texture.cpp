@@ -305,6 +305,27 @@ bool TextureFitsUse(const TextureHeader& h, const shader::ir::TexBinding& use) {
     }
 }
 
+bool ReadTextureWords(const u32* regs, const ConstantBufferBinding* cbufs, const shader::CompiledShader& sh, AddressSpace& space, int sampler_via_header, u32* to, std::string& why) {
+    CloseReads as(space);
+    const auto reg = [regs](u32 m) { return regs[m / 4]; };
+    const u64 tics = (u64{reg(0x1574) & 0xFF} << 32) | reg(0x1578), tscs = (u64{reg(0x155C) & 0xFF} << 32) | reg(0x1560);
+    const u32 tic_max = reg(0x157C) & 0x3FFFFF, tsc_max = reg(0x1564) & 0xFFFFF;
+    const bool via_header = sampler_via_header < 0 ? (reg(0x1234) & 1) : sampler_via_header != 0;
+    for (const auto& [handle, use] : sh.textures) {
+        u32 word = 0;
+        if (!ReadHandle(regs, cbufs, sh.handle_exprs, as, handle, word, why)) return false;
+        const u32 tic = word & 0xFFFFF, tsc = via_header ? tic : word >> 20;
+        if (tic > tic_max || tsc > tsc_max || !as.Read(tics + u64{tic} * 32, to, 32) || !as.Read(tscs + u64{tsc} * 32, to + 8, 32)) return false;
+        to += 16;
+    }
+    for (const auto& u : sh.images) {
+        u32 word = 0;
+        if (!ReadHandle(regs, cbufs, sh.handle_exprs, as, u.handle, word, why) || (word & 0xFFFFF) > tic_max || !as.Read(tics + u64{word & 0xFFFFF} * 32, to, 32)) return false;
+        to += 8;
+    }
+    return true;
+}
+
 bool ReadTextureDescriptors(const u32* regs, const ConstantBufferBinding* cbufs, const HandleExprs& exprs, CloseReads& as, u32 handle, TextureDescriptors& out,
                             std::string& why, int sampler_via_header) {
     u32 word = 0;

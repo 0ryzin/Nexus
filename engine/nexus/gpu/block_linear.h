@@ -42,6 +42,7 @@ struct BlockLinear {
     u32 width_bytes = 0, height = 0, depth = 1;
     u32 block_height_log2 = 0, block_depth_log2 = 0;
 
+    bool operator==(const BlockLinear&) const = default;
     u32 block_rows() const { return kGobHeight << block_height_log2; }
     u32 block_slices() const { return 1u << block_depth_log2; }
     u32 blocks_x() const { return (width_bytes + kGobWidth - 1) / kGobWidth; }

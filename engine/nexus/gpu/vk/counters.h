@@ -39,6 +39,7 @@ public:
     // Queries for one draw, before it is recorded (this may submit the batch, and the batch's first query
     // records the resetting of all of them). `samples`: SET_ZPASS_PIXEL_COUNT.
     std::string Prepare(bool samples, Queries& q);
+    std::string MakeRoom(); // before what an operation takes that must not outlive its batch: Prepare sends none off after this
     void Begin(VkCommandBuffer cmd, const Queries& q) const;
     void End(VkCommandBuffer cmd, const Queries& q) const;
     // After the draw has been recorded: its results are added when the batch has run.

@@ -409,7 +409,19 @@ bool TextureSet::Quick(Item& t, AddressSpace& as, u64 tick) {
     if (news_.memory != k.memory) news_ = surfaces_->Now(as, k.memory);
     const TexturePlan& p = k.plan;
     const bool nothing_new = news_ == k.seen;
-    if (e.sources.empty()) {
+    if (e.sources.empty() && k.at && !nothing_new && k.seen.memory == k.memory && k.seen.space == news_.space) { // only what is new since then is looked into
+        const SurfaceCache::News& o = k.seen;
+        const bool blocks = p.layout.level[0].block_linear;
+        if (o.dirty != news_.dirty && !surfaces_->EachDirtyOver(k.at, [](const CachedSurface*) { return false; })) return false;
+        if (o.in_place != news_.in_place) {
+            if (surfaces_->in_place.Over(k.at, e.stamp.in_place, blocks)) return false;
+            e.stamp.in_place = news_.in_place;
+        }
+        if (o.pending != news_.pending && surfaces_->pending && surfaces_->pending(as, p.header.address, p.header.address + p.layout.total_bytes)) return false;
+        if ((o.writes != news_.writes || o.maps != news_.maps) && !as.Unchanged(p.header.address, p.layout.total_bytes, e.stamp.cpu)) return false;
+        if (!e.stamp.cpu.valid) return false;
+        ++cache_->watched;
+    } else if (e.sources.empty()) {
         if (!nothing_new && !(k.at ? surfaces_->EachDirtyOver(k.at, [](const CachedSurface*) { return false; }) && surfaces_->Unchanged(as, p.header.address, p.layout.total_bytes, k.at, e.stamp, p.layout.level[0].block_linear)
                                    : surfaces_->Quiet(as, p.header.address, p.layout.total_bytes, k.pieces, e.stamp, p.layout.level[0].block_linear))) return false;
         ++cache_->watched;

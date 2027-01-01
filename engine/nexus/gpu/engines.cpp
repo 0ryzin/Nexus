@@ -576,29 +576,18 @@ struct StageMemo final : TextureMemo {
 };
 class StageMemos {
 public:
-    static constexpr u32 kPlaces = 4096;
+    static constexpr u32 kPlaces = 8192, kWays = 4;
     // Reads the textures of `sh` into `words_`; false: they cannot all be read, or it has too many.
     bool Read(const shader::CompiledShader& sh, const u32* regs, const ConstantBufferBinding* cbufs, AddressSpace& as, int sampler_via_header, const std::array<u32, shader::kVaryingWords>& missing) {
         ready_ = false;
         if ((sh.textures.empty() && sh.images.empty()) || sh.textures.size() > 48 || sh.images.size() > 16 || sh.uses_pool) return false;
         words_.resize(sh.textures.size() * 16 + sh.images.size() * 8);
-        CloseReads close(as);
-        u32* to = words_.data();
-        for (const auto& [handle, use] : sh.textures) {
-            why_.clear();
-            if (!ReadTextureDescriptors(regs, cbufs, sh.handle_exprs, close, handle, scratch_, why_, sampler_via_header)) return false;
-            std::memcpy(to, scratch_.tic, 32);
-            std::memcpy(to + 8, scratch_.tsc, 32);
-            to += 16;
-        }
-        for (const auto& u : sh.images) {
-            if (!ReadTextureHeader(regs, cbufs, sh.handle_exprs, as, u.handle, to, why_)) return false;
-            to += 8;
-        }
+        why_.clear();
+        if (!ReadTextureWords(regs, cbufs, sh, as, sampler_via_header, words_.data(), why_)) return false;
         u64 h = reinterpret_cast<uintptr_t>(&sh) ^ as.generation() * 0x9E3779B97F4A7C15ull;
         for (size_t k = 0; k < words_.size(); k += 2) { u64 w; std::memcpy(&w, &words_[k], 8); h = (h ^ w) * 0xBF58476D1CE4E5B9ull; h ^= h >> 29; }
         for (const u32 m : missing) h = (h ^ m) * 0x9E3779B97F4A7C15ull;
-        place_ = static_cast<u32>(h >> 40) & (kPlaces - 1);
+        place_ = static_cast<u32>(h >> 40) & (kPlaces - 1) & ~(kWays - 1);
         missing_ = missing;
         space_ = as.generation() ^ u64{as.id()} << 44;
         shader_ = &sh;
@@ -606,8 +595,11 @@ public:
     }
     std::shared_ptr<StageMemo> Find() const {
         if (!ready_ || places_.empty()) return nullptr;
-        const auto& m = places_[place_];
-        return m && m->first.get() == shader_ && m->space == space_ && m->missing == missing_ && m->words == words_ ? m : nullptr;
+        for (u32 k = 0; k < kWays; ++k) {
+            const auto& m = places_[place_ + k];
+            if (m && m->first.get() == shader_ && m->space == space_ && m->words == words_ && m->missing == missing_) return m;
+        }
+        return nullptr;
     }
     std::shared_ptr<StageMemo> Keep(std::shared_ptr<const shader::CompiledShader> first, std::shared_ptr<const shader::CompiledShader> last) {
         if (!ready_) return nullptr;
@@ -618,16 +610,15 @@ public:
         m->missing = missing_;
         m->space = space_;
         m->words = words_;
-        return places_[place_] = std::move(m);
+        return places_[place_ + (next_++ & (kWays - 1))] = std::move(m);
     }
 private:
     bool ready_ = false;
-    u32 place_ = 0;
+    u32 place_ = 0, next_ = 0;
     u64 space_ = 0;
     const shader::CompiledShader* shader_ = nullptr;
     std::array<u32, shader::kVaryingWords> missing_{};
     std::vector<u32> words_;
-    TextureDescriptors scratch_;
     std::string why_;
     std::vector<std::shared_ptr<StageMemo>> places_;
 };

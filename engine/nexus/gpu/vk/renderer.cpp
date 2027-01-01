@@ -65,11 +65,12 @@ constexpr u32 kCbufBytes = 65536; // the shaders declare 4096 x vec4 per constan
 // The constant buffers of one operation in one piece of transient memory: of each, the bytes its program
 // can reach (CompiledShader::cbuf_bytes), zeros past the guest's buffer and for one that is not bound.
 struct Constants {
-    struct Part { const ConstantBufferBinding* b; u32 bytes; VkDeviceSize at = 0; };
+    struct Part { const ConstantBufferBinding* b; u32 bytes; VkDeviceSize at = 0; CopiedConstants* keep = nullptr; };
     std::vector<Part> parts;
     Device::Buffer buffer;
     std::function<bool(u64 address, u64 size, VkBuffer&, VkDeviceSize&)> in_place; // (VulkanRenderer::ReadInPlace)
     bool short_buffers = false; // a binding may be shorter than what the program can reach
+    std::function<CopiedConstants*(u64 address, u32 size, bool& there)> copied; // (VulkanRenderer::Copied)
     std::vector<VkDescriptorBufferInfo> direct; // by part: where it is read in place
     void Add(const ConstantBufferBinding* b, u32 bytes) { parts.push_back({b, bytes ? bytes : kCbufBytes}); }
     std::string Read(Device& dev, AddressSpace& as, std::vector<std::string>& notices) {
@@ -82,6 +83,13 @@ struct Constants {
             const u32 there = std::min(p.b->size & ~15u, p.bytes);
             if (in_place && p.b->valid && !p.b->host && there && (there == p.bytes || short_buffers) && in_place(p.b->address, there, d.buffer, d.offset) && d.offset % 256 == 0) { d.range = there; continue; }
             d = {};
+            // (what is past the binding's end reads as zeros by itself then: a program that indexes its constants can reach 64 KiB)
+            if (short_buffers) p.bytes = std::clamp(p.b->valid ? (p.b->size + 15) & ~15u : 0u, 16u, p.bytes);
+            if (copied && p.b->valid && !p.b->host && there >= 512 && there == p.bytes) { // as an earlier draw of this batch had it
+                bool same = false;
+                p.keep = copied(p.b->address, there, same);
+                if (same) { d = p.keep->at; continue; }
+            }
             p.at = total;
             total += (p.bytes + 255u) & ~255u; // (minUniformBufferOffsetAlignment is at most 256)
         }
@@ -100,6 +108,7 @@ struct Constants {
                 notices.push_back(some ? "a constant buffer is only partly in mapped GPU memory: the rest is read as zeros" : "a constant buffer in unmapped GPU memory is read as zeros");
             }
             std::memset(to + n, 0, p.bytes - n);
+            if (p.keep) p.keep->at = {buffer.buffer, buffer.offset + p.at, p.bytes};
         }
         return {};
     }
@@ -535,6 +544,19 @@ bool VulkanRenderer::ReadInPlace(AddressSpace& as, u64 address, u64 size, VkBuff
     read_in_place_.push_back(at);
     ++spared;
     return true;
+}
+// Constants of 512 bytes and more that several draws of a batch have bound (a view, a material): copied once, as long as nothing writes there.
+CopiedConstants* VulkanRenderer::Copied(AddressSpace& as, u64 address, u32 size, bool& there) {
+    there = false;
+    if (copied_batch_ != dev_.batches()) { copied_.clear(); copied_batch_ = dev_.batches(); } // (the copies go with their batch)
+    CopiedConstants& c = copied_[address * 0x9E3779B97F4A7C15ull ^ size ^ u64{as.id()} << 48];
+    if (c.address != address || c.size != size || c.as_id != as.id()) c = CopiedConstants{address, as.id(), size, 0, false, {}, {}};
+    ++c.seen;
+    if (c.seen > 2 && c.at.buffer && c.watched && Same(as, address, size, c.stamp)) { there = true; ++constants_reused; return &c; }
+    c.at = {};
+    c.watched = c.seen >= 2; // (not watched for one draw: that would make the game's writes there slow)
+    if (c.watched) Mark(as, address, size, c.stamp);
+    return &c;
 }
 bool VulkanRenderer::ReadDirectly(AddressSpace& as, u64 address, u64 size, VkBuffer& buffer, VkDeviceSize& offset) {
     if (ReadInPlace(as, address, size, buffer, offset)) return true;
@@ -1989,6 +2011,9 @@ std::string VulkanRenderer::Draw(const DrawCall& d, AddressSpace& as) {
     reading_ = "constants";
     constants.short_buffers = caps.robust_buffers;
     constants.in_place = [&](u64 address, u64 size, VkBuffer& b, VkDeviceSize& at) { return ReadInPlace(as, address, size, b, at); };
+    // (not where something below could send the batch off, with which the copies go)
+    if (std::string e = counters_.MakeRoom(); !e.empty()) return fail(e);
+    if (gbindings.empty() && !(reg(0x0744) & 1) && !scene_.on() && !trial_.on) constants.copied = [&](u64 address, u32 size, bool& there) { return Copied(as, address, size, there); };
     for (const Cbuf& c : cbufs) constants.Add(c.b, c.bytes);
     if (std::string e = constants.Read(dev_, as, notices); !e.empty()) return fail(e);
     VkDescriptorSet set;

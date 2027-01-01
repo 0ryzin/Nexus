@@ -121,14 +121,18 @@ std::string Counters::Clear(u32 report) {
     return {};
 }
 
+std::string Counters::MakeRoom() {
+    std::string why;
+    if (next_ != kQueries) return {};
+    if (!dev_.Flush(why)) return why;
+    next_ = 0;
+    return {};
+}
 std::string Counters::Prepare(bool samples, Queries& q) {
     if (!dev_.busy()) next_ = 0; // every query of an earlier batch has been read
     if (!(count_samples_ && samples) && !count_statistics_) return {};
     std::string why;
-    if (next_ == kQueries) {
-        if (!dev_.Flush(why)) return why;
-        next_ = 0;
-    }
+    if (std::string e = MakeRoom(); !e.empty()) return e;
     if (next_ == 0) samples_ready_ = statistics_ready_ = false;
     const bool reset_samples = count_samples_ && samples && !samples_ready_, reset_statistics = count_statistics_ && !statistics_ready_;
     if (reset_samples || reset_statistics) {

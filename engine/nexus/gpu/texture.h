@@ -121,6 +121,7 @@ u32 AutoBlockDepth(u32 log2, u32 slices);
 
 struct ConstantBufferBinding;
 class AddressSpace;
+namespace shader { struct CompiledShader; }
 
 // A bound texture handle's descriptors: the word at handle * 4 in the stage's constant buffer that
 // SET_BINDLESS_TEXTURE selects holds the TIC index (19:0) and TSC index (31:20); with
@@ -187,6 +188,8 @@ private:
     u32 next_ = 0;
 };
 bool ReadTextureDescriptorsOf(const u32* regs, CloseReads& as, u32 word, TextureDescriptors& out, std::string& why, int sampler_via_header = -1);
+// Every word of a program's textures (16 each: the header's, the sampler's) and storage images (8 each), one after another; false: not all can be read.
+bool ReadTextureWords(const u32* regs, const ConstantBufferBinding* cbufs, const shader::CompiledShader& sh, AddressSpace& as, int sampler_via_header, u32* to, std::string& why);
 bool ReadTextureDescriptors(const u32* regs, const ConstantBufferBinding* stage_cbufs, const HandleExprs& exprs, CloseReads& as, u32 handle,
                             TextureDescriptors& out, std::string& why, int sampler_via_header = -1);
 inline bool ReadTextureDescriptors(const u32* regs, const ConstantBufferBinding* stage_cbufs, const HandleExprs& exprs, AddressSpace& as, u32 handle,

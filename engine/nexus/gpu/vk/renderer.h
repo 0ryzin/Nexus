@@ -20,6 +20,7 @@
 #include <memory>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 
 #include "gpu/renderer.h"
@@ -42,6 +43,8 @@ namespace nexus::gpu::vk {
 
 struct GuestFrame; // gpu/vk/presenter.h
 
+struct CopiedConstants { u64 address = 0, as_id = 0; u32 size = 0, seen = 0; bool watched = false; MemoryStamp stamp; VkDescriptorBufferInfo at{}; };
+
 class VulkanRenderer final : public Renderer, public AccessObserver {
 public:
     explicit VulkanRenderer(Device& device) : dev_(device), view_(device), surfaces_(device), masked_clear_(device), textures_(device), streams_(device, surfaces_), counters_(device), pipelines_(device) {
@@ -63,6 +66,7 @@ public:
     bool CopyPieces(u64 from, u64 to, u64 size, AddressSpace& as);
     bool CopyBytes(u64 from, u64 to, u64 size, AddressSpace& as) override;
     bool FillBytes(u64 to, u64 size, u32 word, AddressSpace& as) override;
+    u64 constants_reused = 0;
     u64 fills() const { return fills_; }
     u64 byte_copies() const { return byte_copies_; }
     const TexturePool* texture_pool() const { return pool_.get(); }
@@ -165,6 +169,9 @@ private:
     void CopiedTo(AddressSpace& as, u64 to, u64 size, const AddressSpace::Place& out);
     static u64 Mapped(const AddressSpace& as, u64 address, u64 limit);
     bool ReadDirectly(AddressSpace& as, u64 address, u64 size, VkBuffer& buffer, VkDeviceSize& offset); // by the device, wherever the newest bytes are
+    CopiedConstants* Copied(AddressSpace& as, u64 address, u32 size, bool& there);
+    std::unordered_map<u64, CopiedConstants> copied_;
+    u64 copied_batch_ = ~u64{0};
     bool ReadInPlace(AddressSpace& as, u64 address, u64 size, VkBuffer& buffer, VkDeviceSize& offset);
     // Storage images in the graphics card's memory (SurfaceCache::Mirror): their records get its addresses. For all programs
     // of an operation at once, since images can overlap.
