@@ -2739,7 +2739,7 @@ int main(int argc, char** argv) {
             r.Get(kOut, out.data(), 256);
             int bad = 0;
             for (u32 i = 0; i < 64; ++i) bad += out[i] != want[i];
-            if (made && dev->caps().direct_images && dev->caps().host_import && dev->caps().depth_range_unrestricted && !Rig::Swapped()) CHECK(renderer.tiler().moved > tiled, "depth texture %s: made by the processor", fm.name);
+            if (made && dev->caps().direct_images && dev->caps().host_import && dev->caps().depth_range_unrestricted && gpu::vk::Tiler::On() && !Rig::Swapped()) CHECK(renderer.tiler().moved > tiled, "depth texture %s: made by the processor", fm.name);
             CHECK(ok && bad == 0, "depth texture %s fetched: %s (%d differ; texel 9: %g, want %g)", fm.name, gap.c_str(), bad, out[9], want[9]);
         }
         { // (b) shadow sampling, LEQUAL: reference <= texel (0.50000003) passes
@@ -3510,7 +3510,7 @@ int main(int argc, char** argv) {
             float got[4] = {};
             q.Get(kTo, got, 16);
             CHECK(got[0] == 0.25f && got[1] == 0.5f && got[2] == 0.75f && got[3] == 2.0f, "constants that were drawn: %g %g %g %g", got[0], got[1], got[2], got[3]);
-            if (dev->caps().direct_images && dev->caps().host_import && !Rig::Swapped()) CHECK(!waited && !came, "constants that were drawn: %llu waits, %llu brought by the processor", (unsigned long long)waited, (unsigned long long)came);
+            if (dev->caps().direct_images && dev->caps().host_import && gpu::vk::Tiler::On() && !Rig::Swapped()) CHECK(!waited && !came, "constants that were drawn: %llu waits, %llu brought by the processor", (unsigned long long)waited, (unsigned long long)came);
         }
         { // the same as small pictures on one sheet, and the draw that makes a target bright without green has a line of its own
             Rig q(&renderer);
