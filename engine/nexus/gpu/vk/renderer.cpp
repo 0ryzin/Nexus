@@ -2705,10 +2705,36 @@ bool VulkanRenderer::Blit(const BlitCall& b, AddressSpace& as, std::string& why)
 
 // Programs on the graphics card make the counts of later draws and launches, and the game copies them to where these look for them. Copied
 // by the processor, each of these copies would wait for all the work before it. The place is one of a program's writes from here on.
+// The same where one side is in several pieces of memory: as many copies, if the card has something in hand there at all.
+bool VulkanRenderer::CopyPieces(u64 from, u64 to, u64 size, AddressSpace& as) {
+    const auto in = as.Places(from, size), out = as.Places(to, size);
+    const auto all = [size](const std::vector<AddressSpace::Place>& v) { u64 n = 0; for (const auto& p : v) n += p.hi - p.lo; return n == size; };
+    if (in.empty() || out.empty() || in.size() + out.size() > 64 || !all(in) || !all(out)) return false; // (holes)
+    for (const auto& a : in) for (const auto& b : out) if (a.Overlaps(b)) return false;
+    const u64 done = dev_.completed();
+    bool busy = false;
+    for (const auto& p : in) busy |= (surfaces_.any_dirty() && !surfaces_.DirtyOver(p).empty()) || (batch_in_place_ && dev_.busy() && uses_.Over(p, true, done));
+    for (const auto& p : out) busy |= (surfaces_.any_dirty() && !surfaces_.DirtyOver(p).empty()) || (batch_in_place_ && dev_.busy() && uses_.Over(p, false, done));
+    if (!busy) return false;
+    std::vector<u8> bytes;
+    size_t i = 0, k = 0;
+    for (u64 at = 0, in_end = in[0].hi - in[0].lo, out_end = out[0].hi - out[0].lo; at < size;) {
+        const u64 n = std::min(in_end, out_end) - at;
+        if (!CopyBytes(from + at, to + at, n, as)) { // (nothing to wait for there, for example)
+            bytes.resize(n);
+            if (!as.Read(from + at, bytes.data(), n) || !as.Write(to + at, bytes.data(), n)) return false;
+        }
+        at += n;
+        if (at == in_end && ++i < in.size()) in_end += in[i].hi - in[i].lo;
+        if (at == out_end && ++k < out.size()) out_end += out[k].hi - out[k].lo;
+    }
+    return true;
+}
 bool VulkanRenderer::CopyBytes(u64 from, u64 to, u64 size, AddressSpace& as) {
     if (!view_.available() || !dev_.caps().direct_images || !size || size > u64{64} << 20) return false;
     const AddressSpace::Place in = as.Resolve(from, size), out = as.Resolve(to, size);
-    if (!in || !out || in.Overlaps(out)) return false;
+    if (!in || !out) return CopyPieces(from, to, size, as);
+    if (in.Overlaps(out)) return false;
     const CachedSurface* newest = surfaces_.NewestMirror(as, from, size);
     if (!newest) {
         if (!batch_in_place_ || !dev_.busy()) return false;

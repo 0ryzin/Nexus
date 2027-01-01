@@ -60,6 +60,7 @@ public:
     std::string Draw(const DrawCall& draw, AddressSpace& as) override;
     std::string Clear(const ClearCall& clear, AddressSpace& as) override;
     bool Blit(const BlitCall& blit, AddressSpace& as, std::string& why) override;
+    bool CopyPieces(u64 from, u64 to, u64 size, AddressSpace& as);
     bool CopyBytes(u64 from, u64 to, u64 size, AddressSpace& as) override;
     u64 byte_copies() const { return byte_copies_; }
     const TexturePool* texture_pool() const { return pool_.get(); }

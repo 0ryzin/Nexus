@@ -30,6 +30,7 @@ using namespace nexus::gpu;
 namespace {
 
 constexpr u64 kCpu = 0x10000000, kGpu = 0x100000000, kSize = 0x800000;
+constexpr u64 kAsBlocks = kGpu + 0x10000000; // all of it again, as memory of a block-linear kind
 constexpr u64 kPictures = kGpu + 0x200000, kPictureBytes = 0x300000; // where the pictures lie
 constexpr u64 kCode = kGpu + 0x700000, kThings = kGpu + 0x600000, kTicPool = kGpu + 0x710000, kTscPool = kGpu + 0x71F000;
 
@@ -49,6 +50,9 @@ struct Rig {
         as->Reserve(kSize, 0x20000, 0, true, kGpu);
         if (swap) for (u64 at = 0; at < kSize; at += swap) as->Map(mem, kCpu + (at ^ swap), swap, 0x1000, 0, true, kGpu + at);
         else as->Map(mem, kCpu, kSize, 0x20000, 0, true, kGpu);
+        as->Reserve(kSize, 0x20000, 0, true, kAsBlocks);
+        if (swap) for (u64 at = 0; at < kSize; at += swap) as->Map(mem, kCpu + (at ^ swap), swap, 0x1000, 0xFE, true, kAsBlocks + at);
+        else as->Map(mem, kCpu, kSize, 0x20000, 0xFE, true, kAsBlocks);
         ch.address_space = as;
         ch.classes = {0xB197, 0xB1C0, 0xB0B5, 0x902D, 0xA140};
         gpu.AddChannel(&ch);
@@ -340,9 +344,17 @@ int main(int argc, char** argv) {
             } else { // the copy engine, a run of bytes
                 const u64 n = 4 + below(static_cast<u32>(std::min(a.bl.used(), b.bl.used()) - 4)) / 4 * 4;
                 if (!apart(a, b)) continue;
-                r.Inc(4, 0x0400, {u32(a.at >> 32), u32(a.at), u32(b.at >> 32), u32(b.at), 0, 0, u32(n), 1});
+                const u32 kinds = n >= 1024 ? below(4) : 0; // 1: the source is memory of a block-linear kind, 2: the destination, 3: both
+                const u64 m = kinds == 1 || kinds == 2 ? n / 512 * 512 : n, sa = kinds & 1 ? a.at - kGpu + kAsBlocks : a.at, da = kinds & 2 ? b.at - kGpu + kAsBlocks : b.at;
+                r.Inc(4, 0x0400, {u32(sa >> 32), u32(sa), u32(da >> 32), u32(da), 0, 0, u32(m), 1});
                 r.Inc(4, 0x0300, {2u | 1u << 2 | 1u << 7 | 1u << 8});
-                std::memcpy(r.Model(b.at), r.Model(a.at), n);
+                if (m == n && (kinds == 0 || kinds == 3)) std::memcpy(r.Model(b.at), r.Model(a.at), n);
+                else {
+                    std::vector<u8> t(m);
+                    const auto at = [](u64 k, bool blocks) { return blocks ? (k & ~u64{511}) + GobOffset(k & 63, k >> 6 & 7) : k; };
+                    for (u64 k = 0; k < m; ++k) t[k] = *r.Model(a.at + at(k, kinds == 1));
+                    for (u64 k = 0; k < m; ++k) *r.Model(b.at + at(k, kinds == 2)) = t[k];
+                }
                 std::snprintf(line, sizeof line, "a run: %u -> %u, %llu bytes", ia, ib, (unsigned long long)n);
             }
             ++done[op];

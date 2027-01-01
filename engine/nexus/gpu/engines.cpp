@@ -2190,6 +2190,17 @@ private:
             // copies a texture into a buffer this way expects it; found in Lichii's MaxwellDMA::Launch).
             if (!multi && !remap && c.as.BlockKind(src.base) != c.as.BlockKind(dst.base)) {
                 const bool from = c.as.BlockKind(src.base);
+                // (whole GOBs are a picture of 64 bytes in a row: on the graphics card, if what is there is in its hands)
+                if (std::string why; !ampere_ && !((src.base | dst.base | count) & 511) && count && c.gpu.renderer) {
+                    RectSide gobs, rows;
+                    gobs.pitch = false;
+                    gobs.address = from ? src.base : dst.base;
+                    gobs.bl = BlockLinear{64, count / 64, 1, 0, 0};
+                    rows.address = from ? dst.base : src.base;
+                    rows.pitch_bytes = 64;
+                    if (c.gpu.renderer->CopyRect({from ? gobs : rows, from ? rows : gobs, 64, count / 64}, c.as, why)) return Signal(v, c);
+                    if (!why.empty()) return c.Gap("copy: " + why);
+                }
                 const auto in_gob = [](u64 a) { return (a & ~u64{0x1F0}) | (a & 0x40) >> 2 | (a & 0x10) << 1 | (a & 0x180) >> 1 | (a & 0x20) << 3; };
                 std::vector<u8> buf(count);
                 const auto pieces = [&](u64 base, bool write) {
@@ -2207,6 +2218,10 @@ private:
             } else if (std::string why; plain && multi && c.gpu.renderer && c.gpu.renderer->CopyRect({Side(src), Side(dst), count * src_unit, lines}, c.as, why)) {
             } else {
             if (!why.empty()) return c.Gap("copy: " + why);
+            if (c.gpu.renderer && count && (c.gpu.renderer->OnTheCard(c.as, src.Address(0, 0), std::min<u64>(u64{count} * src_unit, 4096)) || c.gpu.renderer->OnTheCard(c.as, dst.Address(0, 0), std::min<u64>(u64{count} * dst_unit, 4096))))
+                c.gpu.TellOnce(std::string("a copy of what a program of the graphics card makes is made by the processor, which waits for it: ") + (multi ? "lines" : "one line") + (src.pitch ? ", from rows" : ", from blocks") + (dst.pitch ? " to rows" : " to blocks") +
+                               (remap ? plain ? ", elements as they are" : ", elements changed" : "") + (c.as.Resolve(src.Address(0, 0), count) ? "" : ", from several pieces of memory") + (c.as.Resolve(dst.Address(0, 0), count) ? "" : ", to several pieces of memory") +
+                               ((count * src_unit | src.Address(0, 0) | dst.Address(0, 0)) & 3 ? ", not in whole words" : ""));
             // block-linear sides are read and written as a whole, the lines between them one after the other
             const u64 in_row = u64{count} * src_unit, out_row = u64{count} * dst_unit;
             std::vector<u8> all_in, all_out, line_in, line_out;
@@ -2254,7 +2269,9 @@ private:
                 return c.Gap("GPU channel error: copy to unmapped GPU memory (surface " + Hex(dst.base) + ")");
             }
         }
-        // semaphore after the copy: 1 one word, 2 four words (with a timestamp)
+        return Signal(v, c);
+    }
+    Exec Signal(u32 v, Ctx& c) { // semaphore after the copy: 1 one word, 2 four words (with a timestamp)
         const u32 st = Bits(v, 4, 3);
         if (st == 1 || st == 2) {
             const u64 sa = (u64{R(0x240) & 0xFF} << 32) | R(0x244);
